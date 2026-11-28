@@ -199,10 +199,11 @@ pub const AgentConfig = struct {
         else
             null;
 
-        const silence_ms: ?u64 = if (args.alert_silence) |s|
-            try parseDuration(s)
-        else
-            null;
+        const silence_ms: ?u64 = if (args.alert_silence) |s| blk: {
+            const ms = try parseDuration(s);
+            if (ms == 0) return error.InvalidDuration;
+            break :blk ms;
+        } else null;
 
         const regex_rules = try allocator.alloc(RegexRule, args.alert_regexes.len);
         errdefer allocator.free(regex_rules);
@@ -242,14 +243,16 @@ pub const AgentConfig = struct {
             sidecar_headers[i] = try parseHeaderSpec(spec);
         }
 
-        const sidecar_flush_ms: u64 = if (args.sidecar_flush_interval) |s|
-            try parseDuration(s)
-        else
-            5_000;
-        const sidecar_batch_size: u32 = if (args.sidecar_batch_size) |s|
-            std.fmt.parseInt(u32, s, 10) catch return error.InvalidBatchSize
-        else
-            1024;
+        const sidecar_flush_ms: u64 = if (args.sidecar_flush_interval) |s| blk: {
+            const ms = try parseDuration(s);
+            if (ms == 0) return error.InvalidDuration;
+            break :blk ms;
+        } else 5_000;
+        const sidecar_batch_size: u32 = if (args.sidecar_batch_size) |s| blk: {
+            const n = std.fmt.parseInt(u32, s, 10) catch return error.InvalidBatchSize;
+            if (n == 0) return error.InvalidBatchSize;
+            break :blk n;
+        } else 1024;
         if (args.sidecar_url) |url| {
             if (!std.mem.startsWith(u8, url, "https://")) return error.InvalidSidecarUrl;
         }
@@ -333,11 +336,19 @@ pub fn parseDuration(s: []const u8) ParseError!u64 {
     const num = std.fmt.parseInt(u64, s[0..digit_end], 10) catch return error.InvalidDuration;
     const unit = s[digit_end..];
 
-    if (std.mem.eql(u8, unit, "ms")) return num;
-    if (std.mem.eql(u8, unit, "s")) return std.math.mul(u64, num, 1_000) catch return error.InvalidDuration;
-    if (std.mem.eql(u8, unit, "m")) return std.math.mul(u64, num, 60_000) catch return error.InvalidDuration;
-    if (std.mem.eql(u8, unit, "h")) return std.math.mul(u64, num, 3_600_000) catch return error.InvalidDuration;
-    return error.InvalidDuration;
+    const ms: u64 = if (std.mem.eql(u8, unit, "ms"))
+        num
+    else if (std.mem.eql(u8, unit, "s"))
+        std.math.mul(u64, num, 1_000) catch return error.InvalidDuration
+    else if (std.mem.eql(u8, unit, "m"))
+        std.math.mul(u64, num, 60_000) catch return error.InvalidDuration
+    else if (std.mem.eql(u8, unit, "h"))
+        std.math.mul(u64, num, 3_600_000) catch return error.InvalidDuration
+    else
+        return error.InvalidDuration;
+
+    if (ms > std.math.maxInt(i64)) return error.InvalidDuration;
+    return ms;
 }
 
 /// Splits `pattern:N/Ws` into a RegexRule. The `:` is the LAST one in the
@@ -556,5 +567,26 @@ test "a token turns the endpoint on; --listen without one is refused" {
         args.agent_mode = true;
         args.metrics_token = "";
         try testing.expectError(error.MissingMetricsToken, AgentConfig.fromArgs(allocator, args));
+    }
+}
+
+test "parseDuration rejects overflow past maxInt(i64) and fromArgs rejects zero intervals/batch" {
+    try testing.expectError(error.InvalidDuration, parseDuration("9999999999999999999ms"));
+
+    const allocator = testing.allocator;
+    {
+        var args = flags.Args{};
+        args.alert_silence = "0s";
+        try testing.expectError(error.InvalidDuration, AgentConfig.fromArgs(allocator, args));
+    }
+    {
+        var args = flags.Args{};
+        args.sidecar_flush_interval = "0ms";
+        try testing.expectError(error.InvalidDuration, AgentConfig.fromArgs(allocator, args));
+    }
+    {
+        var args = flags.Args{};
+        args.sidecar_batch_size = "0";
+        try testing.expectError(error.InvalidBatchSize, AgentConfig.fromArgs(allocator, args));
     }
 }

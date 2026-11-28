@@ -358,6 +358,7 @@ pub fn isTraceLine(line: []const u8) bool {
     if (line.len >= 2 and line[0] == ' ' and line[1] == ' ') return true;
     if (std.mem.startsWith(u8, line, "goroutine ")) return true;
     if (std.mem.startsWith(u8, line, "[signal ")) return true;
+    if (std.mem.startsWith(u8, line, "runtime stack:")) return true;
     if (std.mem.startsWith(u8, line, "Caused by:")) return true;
     if (std.mem.startsWith(u8, line, "0x")) return true;
     // Rust prints these flush-left under a panic.
@@ -378,7 +379,8 @@ fn isPythonChainLine(line: []const u8) bool {
 /// ordinary log line does not trip them.
 pub fn opensGoTrace(line: []const u8) bool {
     return std.mem.startsWith(u8, line, "goroutine ") or
-        std.mem.startsWith(u8, line, "[signal ");
+        std.mem.startsWith(u8, line, "[signal ") or
+        std.mem.startsWith(u8, line, "runtime stack:");
 }
 
 /// True for a flush-left Go stack frame.
@@ -416,17 +418,23 @@ pub fn isGoFrame(line: []const u8) bool {
 /// no clear PID is present.
 pub fn extractPid(line: []const u8) ?u32 {
     if (std.mem.indexOf(u8, line, "\"pid\":")) |i| {
-        return parseUintAt(line, i + 6);
+        if (parseUintAt(line, i + 6)) |pid| return pid;
     }
-    if (std.mem.indexOf(u8, line, "pid=")) |i| {
-        return parseUintAt(line, i + 4);
-    }
-    if (std.mem.indexOf(u8, line, "[")) |lb| {
-        if (std.mem.indexOfScalarPos(u8, line, lb, ']')) |rb| {
-            if (rb > lb + 1) {
-                return std.fmt.parseInt(u32, line[lb + 1 .. rb], 10) catch null;
-            }
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, line, pos, "pid=")) |i| {
+        const boundary_ok = i == 0 or (!std.ascii.isAlphanumeric(line[i - 1]) and line[i - 1] != '_');
+        if (boundary_ok) {
+            if (parseUintAt(line, i + 4)) |pid| return pid;
         }
+        pos = i + 4;
+    }
+    pos = 0;
+    while (std.mem.indexOfScalarPos(u8, line, pos, '[')) |lb| {
+        const rb = std.mem.indexOfScalarPos(u8, line, lb + 1, ']') orelse break;
+        if (rb > lb + 1 and rb + 1 < line.len and line[rb + 1] == ':') {
+            if (std.fmt.parseInt(u32, line[lb + 1 .. rb], 10)) |pid| return pid else |_| {}
+        }
+        pos = rb + 1;
     }
     return null;
 }
@@ -631,7 +639,7 @@ pub const Tracker = struct {
         self.death_reported = true;
         self.trace.start(now_ms);
         self.trace.free_first = marker == .rust_panic;
-        self.trace.go_mode = marker == .go_panic;
+        self.trace.go_mode = marker == .go_panic or marker == .go_fatal;
         self.trace.python_mode = marker == .python_traceback;
         return null;
     }
@@ -1318,4 +1326,27 @@ test "flush emits a crash still collecting, and nothing otherwise" {
     try testing.expectEqualStrings("panic: boom", ev.detail);
     try testing.expect(t.flush() == null);
     try testing.expect(t.death_reported);
+}
+
+test "extractPid: ignores bracketed non-syslog numbers and substring pid= keys" {
+    try testing.expectEqual(@as(?u32, null), extractPid("panic: runtime error: index out of range [5] with length 3"));
+    try testing.expectEqual(@as(?u32, 1234), extractPid("2026-10-16 [ERROR] nginx[1234]: fatal"));
+    try testing.expectEqual(@as(?u32, null), extractPid("level=error ppid=1 rapid=5 msg=oops"));
+}
+
+test "Tracker: go_fatal enables go_mode and captures runtime stack frames" {
+    const det: Detector = .{ .customs = &.{} };
+    var t = Tracker.init("api", "api.log", 0);
+    var got: std.ArrayList([]u8) = .empty;
+    defer freeAll(&got);
+    try runLines(&t, &det, &.{
+        "fatal error: stack overflow",
+        "runtime stack:",
+        "runtime.throw(0x1, 0x2)",
+        "\t/usr/local/go/src/runtime/panic.go:1077",
+        "INFO restarted",
+    }, &got);
+    try testing.expectEqual(@as(usize, 1), got.items.len);
+    try testing.expect(std.mem.startsWith(u8, got.items[0], "go_fatal|fatal error: stack overflow|"));
+    try testing.expect(std.mem.indexOf(u8, got.items[0], "runtime.throw(0x1, 0x2)") != null);
 }

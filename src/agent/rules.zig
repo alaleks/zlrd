@@ -33,11 +33,14 @@ const WindowedCounter = struct {
     const Bucket = struct { epoch: u64, count: u32 };
 
     fn init(spec: config.ThresholdSpec) WindowedCounter {
-        // Round up so the actual covered span is >= window_ms.
-        const bucket = (spec.window_ms + buckets_per_window - 1) / buckets_per_window;
+        // Round up without overflowing u64 so the covered span is >= window_ms.
+        const bucket = if (spec.window_ms == 0)
+            1
+        else
+            (spec.window_ms - 1) / buckets_per_window + 1;
         return .{
             .window_ms = spec.window_ms,
-            .bucket_size_ms = if (bucket == 0) 1 else bucket,
+            .bucket_size_ms = bucket,
             .threshold = spec.count,
         };
     }
@@ -229,10 +232,9 @@ pub const RuleSet = struct {
         }
 
         for (self.regexes) |*rs| {
-            if (n >= out.len) break;
             if (!rs.re.isMatch(line)) continue;
             rs.window.increment(now_ms);
-            if (rs.window.shouldFire(now_ms)) {
+            if (n < out.len and rs.window.shouldFire(now_ms)) {
                 out[n] = .{
                     .kind = .regex,
                     .rule_id = rs.pattern,
@@ -296,18 +298,27 @@ pub const RuleSet = struct {
         out: []Fired,
     ) usize {
         const window = self.silence_window_ms orelse return 0;
-        if (out.len == 0) return 0;
+        if (window == 0 or out.len == 0) return 0;
 
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
 
-        if (now_ms - last_line_ms < @as(i64, @intCast(window))) return 0;
+        if (now_ms <= last_line_ms) return 0;
+        const elapsed: u64 = @intCast(now_ms - last_line_ms);
+        if (elapsed < window) return 0;
 
-        const epoch = epochOf(now_ms, window);
+        // Latch by the timestamp of the last fire (rather than wall-clock
+        // `now_ms / window`) so a file that goes silent near an epoch boundary
+        // does not fire twice within one check interval.
+        const now_u: u64 = if (now_ms > 0) @intCast(now_ms) else 0;
         if (latch.*) |prev| {
-            if (prev == epoch) return 0;
+            if (now_u < prev) {
+                latch.* = now_u;
+                return 0;
+            }
+            if (now_u - prev < window) return 0;
         }
-        latch.* = epoch;
+        latch.* = now_u;
 
         out[0] = .{
             .kind = .silence,
@@ -617,4 +628,35 @@ test "first_seen: a signature carried over from a previous run does not re-alert
         // And something genuinely new still gets through.
         try testing.expectEqual(@as(usize, 1), try rs.observe(io, "ERROR disk quota exceeded", .Error, "app.log", 2001, &fired));
     }
+}
+
+test "WindowedCounter.init does not overflow on maxInt(u64) window" {
+    const w = WindowedCounter.init(.{ .count = 1, .window_ms = std.math.maxInt(u64) });
+    try testing.expect(w.bucket_size_ms > 0);
+}
+
+test "RuleSet.checkSilence: does not double-fire across epoch boundary and handles zero window" {
+    const allocator = testing.allocator;
+    const io = std.Options.debug_io;
+
+    var args = flags.Args{};
+    args.alert_silence = "60s";
+    var cfg = try config.AgentConfig.fromArgs(allocator, args);
+    defer cfg.deinit(allocator);
+    var rs = try RuleSet.init(allocator, cfg);
+    defer rs.deinit();
+
+    var out: [1]Fired = undefined;
+    var latch: ?u64 = null;
+
+    // Last line right before an epoch boundary (59_900ms with 60_000ms window).
+    try testing.expectEqual(@as(usize, 1), rs.checkSilence(io, "a.log", 59_900, 119_900, &latch, &out));
+    // 1 second later crosses 120_000ms boundary — must stay latched.
+    try testing.expectEqual(@as(usize, 0), rs.checkSilence(io, "a.log", 59_900, 120_900, &latch, &out));
+    // Full window after the first fire — fires again.
+    try testing.expectEqual(@as(usize, 1), rs.checkSilence(io, "a.log", 59_900, 179_900, &latch, &out));
+
+    // Defensive zero window does not divide by zero.
+    rs.silence_window_ms = 0;
+    try testing.expectEqual(@as(usize, 0), rs.checkSilence(io, "a.log", 0, 1_000, &latch, &out));
 }

@@ -21,9 +21,8 @@ pub fn extractLevel(line: []const u8) ?flags.Level {
     }
     if (line[0] == '[') {
         if (simd.findBracketedLevel(line)) |r| {
-            return flags.parseLevelInsensitive(line[r.start..r.end]);
+            if (flags.parseLevelInsensitive(line[r.start..r.end])) |lvl| return lvl;
         }
-        return null;
     }
     if (simd.findLogfmtLevel(line)) |r| {
         if (flags.parseLevelInsensitive(line[r.start..r.end])) |lvl| return lvl;
@@ -73,7 +72,7 @@ inline fn isSpace(c: u8) bool {
 /// What may follow a free-standing level: whitespace, or the `:` / `]` some
 /// formatters attach (`INFO: msg`, `WARN] msg`).
 inline fn isLevelTrailer(c: u8) bool {
-    return isSpace(c) or c == ':' or c == ']';
+    return isSpace(c) or c == ':' or c == ']' or c == '\r';
 }
 
 fn isAllUpper(s: []const u8) bool {
@@ -120,18 +119,23 @@ pub fn normalizeInto(dest: []u8, line: []const u8) usize {
     while (i < line.len and out < dest.len) {
         const c = line[i];
 
-        if (isAsciiDigit(c)) {
-            // Collapse a run of digits to a single '#'.
-            while (i < line.len and isAsciiDigit(line[i])) : (i += 1) {}
-            if (out < dest.len) {
-                dest[out] = '#';
-                out += 1;
-            }
-            continue;
-        }
-
         if (isHexDigit(c)) {
-            // Check for a hex run of length >= 8 (UUIDs, request IDs, hashes).
+            // Collapse standard hyphenated UUIDs (`8-4-4-4-12`) as a single
+            // `<id>` so their 4-char middle segments don't diverge between
+            // digit-only (`1234` -> `#`) and mixed (`e29b` -> `e#b`).
+            if (isUuidAt(line, i)) {
+                const tag = "<id>";
+                for (tag) |b| {
+                    if (out >= dest.len) break;
+                    dest[out] = b;
+                    out += 1;
+                }
+                i += 36;
+                continue;
+            }
+            // Check for a hex run of length >= 8 (request IDs, hashes) before
+            // digit collapsing so digit-prefixed IDs don't split into `#` + a
+            // short tail.
             var j = i;
             while (j < line.len and isHexDigit(line[j])) : (j += 1) {}
             if (j - i >= 8) {
@@ -144,6 +148,16 @@ pub fn normalizeInto(dest: []u8, line: []const u8) usize {
                 i = j;
                 continue;
             }
+        }
+
+        if (isAsciiDigit(c)) {
+            // Collapse a run of digits to a single '#'.
+            while (i < line.len and isAsciiDigit(line[i])) : (i += 1) {}
+            if (out < dest.len) {
+                dest[out] = '#';
+                out += 1;
+            }
+            continue;
         }
 
         dest[out] = std.ascii.toLower(c);
@@ -159,6 +173,18 @@ inline fn isAsciiDigit(c: u8) bool {
 
 inline fn isHexDigit(c: u8) bool {
     return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
+}
+
+/// True when `line[i..]` begins with a standard 36-byte UUID (`8-4-4-4-12` hex).
+fn isUuidAt(line: []const u8, i: usize) bool {
+    if (i + 36 > line.len) return false;
+    const s = line[i..][0..36];
+    if (s[8] != '-' or s[13] != '-' or s[18] != '-' or s[23] != '-') return false;
+    for (s, 0..) |ch, idx| {
+        if (idx == 8 or idx == 13 or idx == 18 or idx == 23) continue;
+        if (!isHexDigit(ch)) return false;
+    }
+    return true;
 }
 
 const testing = std.testing;
@@ -230,4 +256,21 @@ test "errorSignature: distinct messages yield distinct hashes" {
     const a = errorSignature("connection refused");
     const b = errorSignature("permission denied");
     try testing.expect(a != b);
+}
+
+test "extractLevel: leading non-level brackets fall through to later level" {
+    try testing.expectEqual(flags.Level.Error, extractLevel("[2026-10-16 10:00:01] [ERROR] db down").?);
+    try testing.expectEqual(flags.Level.Error, extractLevel("[2026-10-16T10:00:01Z] ERROR db down").?);
+    try testing.expectEqual(flags.Level.Fatal, extractLevel("[main] FATAL cannot bind port").?);
+    try testing.expectEqual(flags.Level.Error, extractLevel("[worker-1] level=error msg=failed").?);
+}
+
+test "normalizeInto: digit-prefixed hex IDs and UUIDs collapse to <id>" {
+    var buf: [128]u8 = undefined;
+    const n1 = normalizeInto(&buf, "req=9a1b2c3d4e user=42");
+    try testing.expectEqualStrings("req=<id> user=#", buf[0..n1]);
+
+    const a = errorSignature("failed req=550e8400-e29b-41d4-a716-446655440000");
+    const b = errorSignature("failed req=a50e8400-1234-41d4-a716-a46655440000");
+    try testing.expectEqual(a, b);
 }

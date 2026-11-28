@@ -347,10 +347,9 @@ pub const JournalSource = struct {
     pub fn requestStop(self: *JournalSource) void {
         self.stop_flag.store(true, .release);
         self.child_mu.lockUncancelable(self.io);
-        const pid = self.child_pid;
-        self.child_mu.unlock(self.io);
+        defer self.child_mu.unlock(self.io);
         if (comptime builtin.os.tag != .windows) {
-            if (pid) |p| std.posix.kill(p, .TERM) catch {};
+            if (self.child_pid) |p| std.posix.kill(p, .TERM) catch {};
         }
     }
 
@@ -380,6 +379,7 @@ pub const JournalSource = struct {
         // free the old one without dangling references.
         var path = try self.allocator.dupe(u8, initial_path);
         defer self.allocator.free(path);
+        defer self.flushAll();
 
         var seek_to_end = true;
         while (!self.stop_flag.load(.acquire)) {
@@ -598,6 +598,18 @@ pub const JournalSource = struct {
         }
     }
 
+    /// Flushes any trace still collecting when the stream ends or stops so a
+    /// crash right before shutdown/EOF is not lost.
+    fn flushAll(self: *JournalSource) void {
+        const now_ms = std.Io.Timestamp.now(self.io, .real).toMilliseconds();
+        var it = self.trackers.valueIterator();
+        while (it.next()) |t| {
+            if (t.*.flush()) |ev| {
+                self.emit(ev, now_ms);
+            }
+        }
+    }
+
     /// Dispatches with the binding-wide counts in place of the tracker's.
     fn emit(self: *JournalSource, ev_in: service.ServiceEvent, now_ms: i64) void {
         var ev = ev_in;
@@ -651,6 +663,7 @@ pub const JournalSource = struct {
         var buf: [read_buf_size]u8 = undefined;
         var carry: std.ArrayList(u8) = .empty;
         defer carry.deinit(self.allocator);
+        defer self.flushAll();
 
         while (!self.stop_flag.load(.acquire)) {
             if (comptime builtin.os.tag != .windows) {
@@ -848,8 +861,8 @@ const echo_window_ms: i64 = 60_000;
 /// crash banner and all.
 pub fn messageFromEntry(json_line: []const u8, buf: []u8) ?[]const u8 {
     if (findJsonStringField(json_line, "MESSAGE")) |raw| return unescapeJsonString(buf, raw);
-    const at = std.mem.indexOf(u8, json_line, "\"MESSAGE\":[") orelse return null;
-    var it = std.mem.tokenizeAny(u8, json_line[at + "\"MESSAGE\":[".len ..], ", ");
+    const arr_start = findJsonArrayStart(json_line, "MESSAGE") orelse return null;
+    var it = std.mem.tokenizeAny(u8, json_line[arr_start..], ", \t");
     var n: usize = 0;
     while (it.next()) |tok| {
         const end = std.mem.indexOfScalar(u8, tok, ']');
@@ -862,6 +875,36 @@ pub fn messageFromEntry(json_line: []const u8, buf: []u8) ?[]const u8 {
         if (end != null) break;
     }
     return buf[0..n];
+}
+
+/// Locates `"key" : [` (tolerating optional whitespace around `:`) and returns
+/// the index right after `[`, or null if absent / not an array.
+fn findJsonArrayStart(s: []const u8, key: []const u8) ?usize {
+    var key_buf: [128]u8 = undefined;
+    const needle = std.fmt.bufPrint(&key_buf, "\"{s}\"", .{key}) catch return null;
+
+    var i: usize = 0;
+    while (true) {
+        const hit = std.mem.indexOfPos(u8, s, i, needle) orelse return null;
+        const boundary_ok = if (hit == 0) true else switch (s[hit - 1]) {
+            '{', ',', ' ', '\t' => true,
+            else => false,
+        };
+        if (!boundary_ok) {
+            i = hit + needle.len;
+            continue;
+        }
+        var j = hit + needle.len;
+        while (j < s.len and (s[j] == ' ' or s[j] == '\t')) : (j += 1) {}
+        if (j >= s.len or s[j] != ':') {
+            i = hit + needle.len;
+            continue;
+        }
+        j += 1;
+        while (j < s.len and (s[j] == ' ' or s[j] == '\t')) : (j += 1) {}
+        if (j >= s.len or s[j] != '[') return null;
+        return j + 1;
+    }
 }
 
 const testing = std.testing;
@@ -1334,4 +1377,26 @@ test "processChunk: split newline-terminated overflow does not drop the next val
     defer freeRecords(rs);
     try testing.expectEqual(@as(usize, 1), rs.len);
     try testing.expectEqual(@as(i64, 99), field(rs[0], "pid").integer);
+}
+
+test "messageFromEntry: tolerates spaces around colon in byte-array MESSAGE" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(
+        "ok",
+        messageFromEntry("{\"MESSAGE\" : [ 111, 107 ], \"_PID\": \"1\"}", &buf).?,
+    );
+}
+
+test "flushAll emits in-flight crash traces on stream end" {
+    var h: Harness = undefined;
+    try h.init("api.service");
+    defer h.deinit();
+
+    h.app("api.service", "panic: shutdown race", 100);
+    h.src.flushAll();
+
+    const rs = try h.records();
+    defer freeRecords(rs);
+    try testing.expectEqual(@as(usize, 1), rs.len);
+    try testing.expectEqualStrings("go_panic", field(rs[0], "marker").string);
 }

@@ -73,6 +73,9 @@ const FileState = struct {
     /// `RuleSet`) so one file's silence alert doesn't suppress the alert
     /// for every other silent file in the same window.
     silence_latch_epoch: ?u64 = null,
+    /// Set when `handleRotation` closed the old file but opening the new one
+    /// transiently failed; `openAppeared` then emits the deferred restart.
+    pending_restart: bool = false,
 };
 
 pub const Watcher = struct {
@@ -83,6 +86,7 @@ pub const Watcher = struct {
     rules: *rules.RuleSet,
     dispatcher: *alert.Dispatcher,
     read_buf: []u8,
+    fired_buf: []rules.Fired,
     stop_flag: std.atomic.Value(bool),
     crash_regexes: []regex.Regex,
     detector: service.Detector,
@@ -145,6 +149,10 @@ pub const Watcher = struct {
         const buf = try allocator.alloc(u8, read_buf_size);
         errdefer allocator.free(buf);
 
+        // Size for worst-case single-line fan-out: 1 error_rate + N regex + 1 first_seen.
+        const fired_buf = try allocator.alloc(rules.Fired, rs.regexes.len + 2);
+        errdefer allocator.free(fired_buf);
+
         // Compile user-supplied crash markers once. Pure-Zig regex engine
         // borrows the pattern slice; cfg outlives the watcher.
         //
@@ -172,6 +180,7 @@ pub const Watcher = struct {
             .rules = rs,
             .dispatcher = dispatcher,
             .read_buf = buf,
+            .fired_buf = fired_buf,
             .stop_flag = .init(false),
             .crash_regexes = regexes,
             .detector = .{ .customs = regexes },
@@ -185,6 +194,8 @@ pub const Watcher = struct {
         }
         self.allocator.free(self.files);
         self.allocator.free(self.read_buf);
+        self.allocator.free(self.fired_buf);
+        for (self.crash_regexes) |*r| r.deinit();
         self.allocator.free(self.crash_regexes);
         self.* = undefined;
     }
@@ -262,9 +273,9 @@ pub const Watcher = struct {
         // (possibly unlinked) inode, so its fstat() would never notice.
         if (std.Io.Dir.cwd().statFile(self.io, f.path, .{})) |path_stat| {
             if (f.fd == null) {
-                try self.openAppeared(f, path_stat.inode);
+                try self.openAppeared(f);
             } else if (path_stat.inode != f.inode) {
-                consumed += try self.handleRotation(f, path_stat.inode);
+                consumed += try self.handleRotation(f);
             }
         } else |_| {
             // Missing: not created yet, or mid-swap. Keep reading the open
@@ -318,12 +329,25 @@ pub const Watcher = struct {
         return n < f.head_len or !std.mem.eql(u8, buf[0..n], f.head[0..f.head_len]);
     }
 
-    fn openAppeared(self: *Watcher, f: *FileState, inode: std.Io.File.INode) !void {
-        f.fd = try std.Io.Dir.cwd().openFile(self.io, f.path, .{});
-        f.inode = inode;
+    fn openAppeared(self: *Watcher, f: *FileState) !void {
+        const fd = try std.Io.Dir.cwd().openFile(self.io, f.path, .{});
+        errdefer fd.close(self.io);
+        // Stat the opened fd directly so a rotation between the path stat and
+        // openFile never leaves `f.inode` out of sync with `f.fd`.
+        const st = try fd.stat(self.io);
+        f.fd = fd;
+        f.inode = st.inode;
         f.position = 0;
         f.head_len = 0;
         self.metrics.observeRotation();
+        if (f.pending_restart) {
+            f.pending_restart = false;
+            if (f.tracker) |*t| {
+                const now_ms = nowMs(self.io);
+                const ev = t.observeInodeChange(now_ms);
+                self.dispatcher.dispatchService(ev, now_ms);
+            }
+        }
         log.info("{s} appeared; following it", .{f.path});
     }
 
@@ -331,20 +355,34 @@ pub const Watcher = struct {
     /// its end. The writer may have appended right up to the rename, and the
     /// old inode stays readable through our fd even once it is unlinked or
     /// compressed away — closing it first is how those last lines were lost.
-    fn handleRotation(self: *Watcher, f: *FileState, new_inode: std.Io.File.INode) !usize {
+    fn handleRotation(self: *Watcher, f: *FileState) !usize {
         const old = f.fd.?;
         const drained = self.readFrom(f, old, std.math.maxInt(usize)) catch 0;
         // The old file is finished, so an unterminated last line is whole.
         if (f.carry.items.len > 0) {
+            defer f.carry.clearRetainingCapacity();
             try self.handleLine(f, f.carry.items);
-            f.carry.clearRetainingCapacity();
+        }
+        // Flush any crash trace that was still collecting in the old file
+        // before `observeInodeChange` resets the tracker.
+        if (f.tracker) |*t| {
+            const now_ms = nowMs(self.io);
+            if (t.flush()) |crash_ev| {
+                self.dispatcher.dispatchService(crash_ev, now_ms);
+            }
         }
         old.close(self.io);
         f.fd = null;
-        f.fd = try std.Io.Dir.cwd().openFile(self.io, f.path, .{});
-        f.inode = new_inode;
         f.position = 0;
         f.head_len = 0;
+        f.pending_restart = true;
+
+        const new_fd = try std.Io.Dir.cwd().openFile(self.io, f.path, .{});
+        errdefer new_fd.close(self.io);
+        const st = try new_fd.stat(self.io);
+        f.fd = new_fd;
+        f.inode = st.inode;
+        f.pending_restart = false;
         self.metrics.observeRotation();
 
         if (f.tracker) |*t| {
@@ -376,16 +414,22 @@ pub const Watcher = struct {
     }
 
     fn handleLine(self: *Watcher, f: *FileState, line_in: []const u8) !void {
-        const line = if (line_in.len > max_line_bytes) line_in[0..max_line_bytes] else line_in;
+        // Strip trailing CR from CRLF log files so empty lines and line-end
+        // matchers (Go stack frames, level trailers) behave identically across
+        // POSIX and Windows.
+        const trimmed = if (line_in.len > 0 and line_in[line_in.len - 1] == '\r')
+            line_in[0 .. line_in.len - 1]
+        else
+            line_in;
+        const line = if (trimmed.len > max_line_bytes) trimmed[0..max_line_bytes] else trimmed;
         const level = signature.extractLevel(line);
         self.metrics.observeLine(level, line.len);
 
         const now_ms = nowMs(self.io);
         f.last_line_ms = now_ms;
 
-        var fired: [8]rules.Fired = undefined;
-        const n = try self.rules.observe(self.io, line, level, f.path, now_ms, &fired);
-        for (fired[0..n]) |entry| self.dispatcher.dispatch(entry, now_ms);
+        const n = try self.rules.observe(self.io, line, level, f.path, now_ms, self.fired_buf);
+        for (self.fired_buf[0..n]) |entry| self.dispatcher.dispatch(entry, now_ms);
 
         if (f.tracker) |*t| {
             while (t.observe(line, level, &self.detector, now_ms)) |ev| {
@@ -544,4 +588,114 @@ test "a file that does not exist at start is followed from its start once it doe
     try fx.write("a\nb\nc\n", .{});
     try fx.drain();
     try testing.expectEqual(@as(u64, 3), fx.lines());
+}
+
+test "mv rotation right after a crash flushes the crash before emitting restart" {
+    const allocator = testing.allocator;
+    const io = std.Options.debug_io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var log_buf: [160]u8 = undefined;
+    const log_path = try std.fmt.bufPrint(&log_buf, ".zig-cache/tmp/{s}/api.log", .{tmp.sub_path});
+    var alert_buf: [160]u8 = undefined;
+    const alert_path = try std.fmt.bufPrint(&alert_buf, ".zig-cache/tmp/{s}/alerts.jsonl", .{tmp.sub_path});
+    var rot_buf: [176]u8 = undefined;
+    const rot_path = try std.fmt.bufPrint(&rot_buf, "{s}.1", .{log_path});
+
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, log_path, .{});
+        defer f.close(io);
+    }
+
+    var svc_buf: [200]u8 = undefined;
+    const svc_spec = try std.fmt.bufPrint(&svc_buf, "api={s}", .{log_path});
+    const services = [_][]const u8{svc_spec};
+    var args = flags.Args{};
+    args.alert_file = alert_path;
+    args.services = &services;
+
+    var m = metrics.Metrics.init(0);
+    m.registerService("api");
+    var cfg = try config.AgentConfig.fromArgs(allocator, args);
+    defer cfg.deinit(allocator);
+    var rs = try rules.RuleSet.init(allocator, cfg);
+    defer rs.deinit();
+    var d = try alert.Dispatcher.init(io, cfg.sinks, &m, false);
+    defer d.deinit();
+    const paths = [_][]const u8{log_path};
+    var w = try Watcher.init(allocator, io, &m, &rs, &d, &cfg, &paths);
+    defer w.deinit();
+
+    // Service writes a CRLF panic, rotates immediately before the next poll.
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, log_path, .{ .truncate = false, .read = true });
+        defer f.close(io);
+        try f.writePositionalAll(io, "panic: boom\r\n\r\ngoroutine 1 [running]:\r\nmain.main()\r\n\t/app/main.go:9\r\n", 0);
+    }
+    try std.Io.Dir.cwd().rename(log_path, std.Io.Dir.cwd(), rot_path, io);
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, log_path, .{});
+        defer f.close(io);
+    }
+
+    _ = try w.drainFile(&w.files[0]);
+
+    const contents = try std.Io.Dir.cwd().readFileAlloc(io, alert_path, allocator, .limited(64 * 1024));
+    defer allocator.free(contents);
+    var saw_crash = false;
+    var saw_restart = false;
+    var it = std.mem.tokenizeScalar(u8, contents, '\n');
+    while (it.next()) |line| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed.deinit();
+        const kind = parsed.value.object.get("kind").?.string;
+        if (std.mem.eql(u8, kind, "service_crash")) {
+            saw_crash = true;
+            try testing.expect(std.mem.indexOf(u8, parsed.value.object.get("stack_trace").?.string, "main.main()") != null);
+        }
+        if (std.mem.eql(u8, kind, "service_restart")) saw_restart = true;
+    }
+    try testing.expect(saw_crash);
+    try testing.expect(saw_restart);
+}
+
+test "watcher fires more than 8 rules on a single line without dropping" {
+    const allocator = testing.allocator;
+    const io = std.Options.debug_io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var log_buf: [160]u8 = undefined;
+    const log_path = try std.fmt.bufPrint(&log_buf, ".zig-cache/tmp/{s}/many.log", .{tmp.sub_path});
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, log_path, .{});
+        defer f.close(io);
+    }
+
+    const regexes = [_][]const u8{
+        "r1:1/10s", "r2:1/10s", "r3:1/10s", "r4:1/10s", "r5:1/10s",
+        "r6:1/10s", "r7:1/10s", "r8:1/10s", "r9:1/10s",
+    };
+    var args = flags.Args{};
+    args.alert_error_rate = "1/10s";
+    args.alert_first_seen = true;
+    args.alert_regexes = &regexes;
+
+    var m = metrics.Metrics.init(0);
+    var cfg = try config.AgentConfig.fromArgs(allocator, args);
+    defer cfg.deinit(allocator);
+    cfg.sinks.stderr = false;
+    var rs = try rules.RuleSet.init(allocator, cfg);
+    defer rs.deinit();
+    var d = try alert.Dispatcher.init(io, cfg.sinks, &m, false);
+    defer d.deinit();
+    const paths = [_][]const u8{log_path};
+    var w = try Watcher.init(allocator, io, &m, &rs, &d, &cfg, &paths);
+    defer w.deinit();
+
+    try w.handleLine(&w.files[0], "ERROR r1 r2 r3 r4 r5 r6 r7 r8 r9");
+    try testing.expectEqual(@as(u64, 1), m.alerts_fired_total[@backingInt(metrics.RuleKind.error_rate)].load(.monotonic));
+    try testing.expectEqual(@as(u64, 9), m.alerts_fired_total[@backingInt(metrics.RuleKind.regex)].load(.monotonic));
+    try testing.expectEqual(@as(u64, 1), m.alerts_fired_total[@backingInt(metrics.RuleKind.first_seen)].load(.monotonic));
 }

@@ -98,8 +98,11 @@ pub const Sidecar = struct {
     /// Active producer-facing buffer + arena. Swapped under `mutex` at flush.
     active: Buffer,
 
-    /// Set by `stop` — the flush thread observes it on each tick.
+    /// Set by `stop` — the flush thread observes it immediately via `shutdown_event`.
     shutdown: std.atomic.Value(bool) = .init(false),
+    shutdown_event: std.Io.Event = .unset,
+    started: bool = false,
+    final_flushed: bool = false,
     /// Events dropped because the queue hit its `max_queue` cap.
     dropped_queue_full: std.atomic.Value(u64) = .init(0),
     /// Events dropped because cloning into the arena ran out of memory.
@@ -163,6 +166,7 @@ pub const Sidecar = struct {
     }
 
     pub fn deinit(self: *Sidecar) void {
+        self.stop();
         self.active.deinit(self.allocator);
         self.allocator.free(self.resource_attrs);
         self.transport.deinit();
@@ -171,61 +175,33 @@ pub const Sidecar = struct {
 
     pub fn start(self: *Sidecar) !void {
         self.thread = try std.Thread.spawn(.{}, runLoop, .{self});
+        self.started = true;
     }
 
-    /// Signals shutdown and joins the flush thread. Time-bounded: if the
-    /// flush thread is wedged inside a stalled HTTP fetch, we give it
-    /// `flush_deadline_ms` to settle, then tear down the HTTP client to
-    /// unblock the syscall. After join returns we drain one final flush
-    /// so in-flight events aren't lost (unless the watchdog already aborted
-    /// the transport).
+    /// Signals shutdown, wakes and joins the flush thread, and drains one
+    /// final flush so in-flight events aren't lost. Idempotent.
+    ///
+    /// Per-request timeouts are enforced inside `Transport.post` via
+    /// `std.Io.Select`, so joining the flush thread is bounded without
+    /// touching `transport.client` concurrently from a second thread.
     pub fn stop(self: *Sidecar) void {
         self.shutdown.store(true, .release);
+        self.shutdown_event.set(self.io);
         if (self.thread) |t| {
-            self.joinWithWatchdog(t);
+            t.join();
             self.thread = null;
         }
-        self.flushOnce();
-        // shortcut: the retry queue lives in memory; a collector still down
-        // at shutdown loses it. A disk spool like the webhook one would not.
-        if (self.active.queue.items.len > 0) {
-            log.warn("sidecar: {d} records not delivered at shutdown", .{self.active.queue.items.len});
-        }
-    }
-
-    fn joinWithWatchdog(self: *Sidecar, t: std.Thread) void {
-        // Spawn a watchdog that, after `flush_deadline_ms`, force-aborts the
-        // in-flight flush by tearing down the HTTP client. join() then
-        // unblocks because the syscall inside fetch returns an error.
-        const Wd = struct {
-            fn run(s: *Sidecar) void {
-                const deadline_ms = s.flush_deadline_ms;
-                var elapsed: u64 = 0;
-                const tick: u64 = 100;
-                while (elapsed < deadline_ms) {
-                    if (!s.flush_in_progress.load(.acquire)) return;
-                    std.Io.sleep(s.io, std.Io.Duration.fromMilliseconds(@intCast(tick)), .awake) catch return;
-                    elapsed += tick;
-                }
-                if (s.flush_in_progress.load(.acquire)) {
-                    log.warn("sidecar: flush wedged past deadline; aborting transport", .{});
-                    s.transport.client.deinit();
-                    // Re-init a fresh client so subsequent flushOnce calls
-                    // from `stop()` (after join returns) don't double-free.
-                    s.transport.client = .{ .allocator = s.allocator, .io = s.io };
-                    // The fresh client knows only the system store.
-                    s.transport.installCa() catch {};
-                }
+        if (self.started and !self.final_flushed) {
+            self.final_flushed = true;
+            if (self.active.queue.items.len > 0) {
+                self.flushOnce();
             }
-        };
-        const watchdog = std.Thread.spawn(.{}, Wd.run, .{self}) catch {
-            // Best-effort: without a watchdog we may block on join, but the
-            // process is shutting down anyway.
-            t.join();
-            return;
-        };
-        t.join();
-        watchdog.join();
+            // shortcut: the retry queue lives in memory; a collector still down
+            // at shutdown loses it. A disk spool like the webhook one would not.
+            if (self.active.queue.items.len > 0) {
+                log.warn("sidecar: {d} records not delivered at shutdown", .{self.active.queue.items.len});
+            }
+        }
     }
 
     // ─── Producer API ────────────────────────────────────────────────────
@@ -257,8 +233,8 @@ pub const Sidecar = struct {
                 .{ .key = "alert.rule_id", .value = .{ .string = fired.rule_id } },
                 .{ .key = "log.file.path", .value = .{ .string = fired.file_path } },
                 .{ .key = "alert.threshold_count", .value = .{ .int = @intCast(fired.threshold_count) } },
-                .{ .key = "alert.threshold_window_ms", .value = .{ .int = @intCast(fired.threshold_window_ms) } },
-                .{ .key = "alert.observed_count", .value = .{ .int = @intCast(fired.observed_count) } },
+                .{ .key = "alert.threshold_window_ms", .value = .{ .int = clampI64(fired.threshold_window_ms) } },
+                .{ .key = "alert.observed_count", .value = .{ .int = clampI64(fired.observed_count) } },
                 .{ .key = "log.line", .value = .{ .string = fired.line } },
             },
         );
@@ -389,19 +365,28 @@ pub const Sidecar = struct {
         };
     }
 
-    /// Drift-free scheduler: sleeps until `last_tick + interval` rather than
-    /// for a fixed `interval` regardless of how long the previous flush took.
-    /// Prevents the cadence from slowly skewing on slow collectors.
+    /// Drift-free monotonic scheduler: uses the `.awake` clock (immune to wall
+    /// clock jumps), wakes immediately on `shutdown_event`, and clamps after a
+    /// slow flush so an outage never triggers a catch-up burst.
     fn runLoop(self: *Sidecar) void {
-        var next_wake_ms = nowMs(self.io) + @as(i64, @intCast(self.flush_interval_ms));
+        const interval_ms: i64 = @max(@as(i64, 1), clampI64(self.flush_interval_ms));
+        var next_wake_ms = awakeMs(self.io) +| interval_ms;
         while (!self.shutdown.load(.acquire)) {
-            const now = nowMs(self.io);
-            const sleep_ms: u64 = if (next_wake_ms > now) @intCast(next_wake_ms - now) else 0;
+            const now = awakeMs(self.io);
+            const sleep_ms: i64 = if (next_wake_ms > now) next_wake_ms - now else 0;
             if (sleep_ms > 0) {
-                std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(@intCast(sleep_ms)), .awake) catch break;
+                self.shutdown_event.waitTimeout(self.io, .{
+                    .duration = .{ .raw = std.Io.Duration.fromMilliseconds(sleep_ms), .clock = .awake },
+                }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => break,
+                };
             }
+            if (self.shutdown.load(.acquire)) break;
             self.flushOnce();
-            next_wake_ms += @intCast(self.flush_interval_ms);
+            const after = awakeMs(self.io);
+            const candidate = next_wake_ms +| interval_ms;
+            next_wake_ms = if (candidate > after) candidate else after +| interval_ms;
         }
     }
 
@@ -522,6 +507,14 @@ pub const Sidecar = struct {
 
 fn nowMs(io: std.Io) i64 {
     return std.Io.Timestamp.now(io, .real).toMilliseconds();
+}
+
+fn awakeMs(io: std.Io) i64 {
+    return std.Io.Timestamp.now(io, .awake).toMilliseconds();
+}
+
+fn clampI64(v: u64) i64 {
+    return @intCast(@min(v, @as(u64, std.math.maxInt(i64))));
 }
 
 fn timeNsFromMs(ms: i64) u64 {
@@ -825,4 +818,22 @@ test "pushClone: honours the queue cap and counts the drops" {
     for (0..5) |_| s.pushClone(1, .info, "INFO", "b", &.{});
     try testing.expectEqual(@as(usize, 3), s.active.queue.items.len);
     try testing.expectEqual(@as(u64, 2), s.dropped_queue_full.load(.monotonic));
+}
+
+test "Sidecar: stop wakes a sleeping runLoop immediately and deinit is idempotent" {
+    const io = testing.io;
+    var m = metrics_mod.Metrics.init(0);
+    var s = try Sidecar.init(testing.allocator, io, .{
+        .base_url = "https://127.0.0.1:1",
+        .headers = &.{},
+        .flush_interval_ms = 60_000,
+        .metrics = &m,
+    });
+    defer s.deinit();
+
+    try s.start();
+    const start = std.Io.Clock.awake.now(io);
+    s.stop();
+    const elapsed_ms = start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    try testing.expect(elapsed_ms < 2_000);
 }

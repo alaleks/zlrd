@@ -92,11 +92,17 @@ pub fn backoffMs(attempt: u8) u64 {
     return @min(base_backoff_ms << shift, max_backoff_ms);
 }
 
+/// Bound on a single webhook HTTP POST attempt so one wedged endpoint cannot
+/// stall delivery to every other webhook or hang shutdown indefinitely.
+pub const default_timeout_ms: u64 = 10_000;
+
 pub const Options = struct {
     /// `--webhook-secret`. Null sends requests unsigned.
     secret: ?[]const u8 = null,
     /// Where undeliverable alerts wait. Null keeps retries in memory only.
     spool_path: ?[]const u8 = null,
+    /// Per-request HTTP timeout in milliseconds.
+    timeout_ms: u64 = default_timeout_ms,
 };
 
 pub const Sender = struct {
@@ -125,8 +131,10 @@ pub const Sender = struct {
     /// The actual POST. A field so the tests can script outcomes without a
     /// network.
     post: *const fn (*Sender, []const u8, []const u8) Outcome = httpPost,
+    timeout_ms: u64 = default_timeout_ms,
 
     shutdown: std.atomic.Value(bool) = .init(false),
+    shutdown_event: std.Io.Event = .unset,
     /// Number of webhook events dropped since startup (queue full,
     /// allocation failure, rejected or out of retries with no room in the
     /// spool). Exposed for diagnostics.
@@ -171,6 +179,7 @@ pub const Sender = struct {
             .secret = opts.secret,
             .queue = .empty,
             .spool = spool,
+            .timeout_ms = opts.timeout_ms,
         };
     }
 
@@ -197,6 +206,7 @@ pub const Sender = struct {
     /// Signals shutdown and joins the worker. Idempotent.
     pub fn stop(self: *Sender) void {
         self.shutdown.store(true, .release);
+        self.shutdown_event.set(self.io);
         if (self.thread) |t| {
             t.join();
             self.thread = null;
@@ -220,18 +230,19 @@ pub const Sender = struct {
             _ = self.dropped_total.fetchAdd(1, .monotonic);
             return;
         };
-        errdefer self.allocator.free(url_copy);
 
         const payload_copy = self.allocator.dupe(u8, payload) catch {
+            self.allocator.free(url_copy);
             _ = self.dropped_total.fetchAdd(1, .monotonic);
             return;
         };
-        errdefer self.allocator.free(payload_copy);
 
         self.queue.append(self.allocator, .{
             .url = url_copy,
             .payload = payload_copy,
         }) catch {
+            self.allocator.free(payload_copy);
+            self.allocator.free(url_copy);
             _ = self.dropped_total.fetchAdd(1, .monotonic);
         };
     }
@@ -239,7 +250,12 @@ pub const Sender = struct {
     fn runLoop(self: *Sender) void {
         while (!self.shutdown.load(.acquire)) {
             if (self.step(nowMs(self.io))) continue;
-            std.Io.sleep(self.io, std.Io.Duration.fromMilliseconds(idle_sleep_ms), .awake) catch break;
+            self.shutdown_event.waitTimeout(self.io, .{
+                .duration = .{ .raw = std.Io.Duration.fromMilliseconds(idle_sleep_ms), .clock = .awake },
+            }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => break,
+            };
         }
 
         // Drain whatever remained at shutdown: one attempt each for the
@@ -366,6 +382,37 @@ pub const Sender = struct {
         return item;
     }
 
+    const FetchAttempt = union(enum) {
+        done: std.http.Client.FetchError!std.http.Client.FetchResult,
+        timeout: std.Io.Cancelable!void,
+    };
+
+    fn fetchOnce(self: *Sender, url: []const u8, payload: []const u8) std.http.Client.FetchError!std.http.Client.FetchResult {
+        return self.client.fetch(.{
+            .location = .{ .url = url },
+            .method = .POST,
+            .payload = payload,
+            .headers = .{ .content_type = .{ .override = "application/json" } },
+            .extra_headers = self.extra_headers,
+        });
+    }
+
+    fn postWithTimeout(self: *Sender, url: []const u8, payload: []const u8) !std.http.Client.FetchResult {
+        var buf: [2]FetchAttempt = undefined;
+        var sel: std.Io.Select(FetchAttempt) = .init(self.io, &buf);
+        defer sel.cancelDiscard();
+        sel.concurrent(.done, fetchOnce, .{ self, url, payload }) catch return self.fetchOnce(url, payload);
+        sel.concurrent(.timeout, std.Io.sleep, .{
+            self.io,
+            std.Io.Duration.fromMilliseconds(@intCast(@min(self.timeout_ms, @as(u64, std.math.maxInt(i64))))),
+            .awake,
+        }) catch {};
+        return switch (try sel.await()) {
+            .done => |r| r,
+            .timeout => error.Timeout,
+        };
+    }
+
     fn httpPost(self: *Sender, url: []const u8, payload: []const u8) Outcome {
         var sig_buf: [signature_len]u8 = undefined;
         if (self.secret) |key| {
@@ -374,13 +421,7 @@ pub const Sender = struct {
                 .value = sign(&sig_buf, key, payload),
             };
         }
-        const result = self.client.fetch(.{
-            .location = .{ .url = url },
-            .method = .POST,
-            .payload = payload,
-            .headers = .{ .content_type = .{ .override = "application/json" } },
-            .extra_headers = self.extra_headers,
-        }) catch |err| {
+        const result = self.postWithTimeout(url, payload) catch |err| {
             log.warn("webhook POST {s} failed: {t}", .{ url, err });
             return .retry;
         };
@@ -425,12 +466,16 @@ pub const Spool = struct {
     /// or the write failed.
     pub fn append(self: *Spool, url: []const u8, payload: []const u8) bool {
         if (std.mem.indexOfAny(u8, url, "\t\n") != null or std.mem.indexOfScalar(u8, payload, '\n') != null) return false;
-        const len = url.len + payload.len + 2;
-        if (self.size + len > self.max_bytes) return false;
+        const len: u64 = @as(u64, url.len) + @as(u64, payload.len) + 2;
+        if (len > self.max_bytes or self.size > self.max_bytes - len) return false;
         const parts = [_][]const u8{ url, "\t", payload, "\n" };
         var off = self.size;
         for (parts) |p| {
-            self.file.writePositionalAll(self.io, p, off) catch return false;
+            self.file.writePositionalAll(self.io, p, off) catch {
+                // Roll back any partial record bytes so a restart doesn't read a torn line.
+                self.file.setLength(self.io, self.size) catch {};
+                return false;
+            };
             off += p.len;
         }
         self.size = off;
@@ -441,12 +486,17 @@ pub const Spool = struct {
     /// The whole file, which is then emptied. Null when there is nothing in it.
     pub fn takeAll(self: *Spool, allocator: std.mem.Allocator) !?[]u8 {
         if (self.size == 0) return null;
-        const buf = try allocator.alloc(u8, @intCast(self.size));
+        const expected = std.math.cast(usize, self.size) orelse return error.OutOfMemory;
+        var buf = try allocator.alloc(u8, expected);
         errdefer allocator.free(buf);
         const n = try self.file.readPositionalAll(self.io, buf, 0);
+        if (n < buf.len) {
+            // Shrink so the caller's `allocator.free` matches the exact allocation size.
+            buf = try allocator.realloc(buf, n);
+        }
         try self.file.setLength(self.io, 0);
         self.size = 0;
-        return buf[0..n];
+        return buf;
     }
 };
 
@@ -732,4 +782,52 @@ test "spool: bounded, and refuses what it cannot frame" {
     try testing.expect(try s.takeAll(testing.allocator) == null);
     try testing.expect(parseSpoolLine("no-tab") == null);
     try testing.expect(parseSpoolLine("\t{}") == null);
+}
+
+test "Sender.send does not leak when allocation fails mid-enqueue" {
+    const io = std.Options.debug_io;
+    // Fail on the 2nd allocation inside `send` (payload_copy) and on the 3rd (queue grow).
+    for ([_]usize{ 1, 2 }) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var sender = try Sender.init(testing.allocator, io, &.{}, .{});
+        defer sender.deinit();
+        const saved_alloc = sender.allocator;
+        sender.allocator = failing.allocator();
+        sender.send("https://example.test/hook", "{\"a\":1}");
+        sender.allocator = saved_alloc;
+        try testing.expectEqual(@as(u64, 1), sender.dropped_total.load(.monotonic));
+    }
+}
+
+test "Spool.takeAll shrinks cleanly when file truncated externally" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const path = try tmpSpoolPath(&path_buf, &tmp);
+    var s = try Spool.open(std.Options.debug_io, path, 1024);
+    defer s.close();
+
+    try testing.expect(s.append("https://a", "{\"x\":1}"));
+    // Simulate external truncation after size was recorded.
+    try s.file.setLength(std.Options.debug_io, 5);
+    const all = (try s.takeAll(testing.allocator)).?;
+    defer testing.allocator.free(all);
+    try testing.expectEqual(@as(usize, 5), all.len);
+}
+
+test "httpPost times out against an unresponsive peer" {
+    const io = testing.io;
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var srv = try addr.listen(io, .{});
+    defer srv.deinit(io);
+    var url_buf: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/hook", .{srv.socket.address.getPort()});
+
+    var sender = try Sender.init(testing.allocator, io, &.{}, .{ .timeout_ms = 200 });
+    defer sender.deinit();
+
+    const start = std.Io.Clock.awake.now(io);
+    try testing.expectEqual(Outcome.retry, sender.httpPost(url, "{}"));
+    const elapsed_ms = start.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+    try testing.expect(elapsed_ms < 2_000);
 }

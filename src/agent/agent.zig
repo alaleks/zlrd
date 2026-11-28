@@ -211,9 +211,12 @@ pub fn run(
         }
     }
     for (cfg.journal_units) |spec| {
+        // Reserve both list slots up front so neither append can fail after
+        // the source is owned or the thread is spawned (preventing double-free
+        // and unjoined threads on OOM).
+        try journals.ensureUnusedCapacity(allocator, 1);
+        try journal_threads.ensureUnusedCapacity(allocator, 1);
         const js = try allocator.create(journal.JournalSource);
-        // Until `journals` owns it, nothing else will free it.
-        errdefer allocator.destroy(js);
         js.* = journal.JournalSource.init(
             allocator,
             io,
@@ -223,12 +226,12 @@ pub fn run(
             &w.detector,
         );
         if (store_storage) |*st| js.setStore(st);
-        try journals.append(allocator, js);
+        journals.appendAssumeCapacity(js);
         const th = std.Thread.spawn(.{}, runJournal, .{js}) catch |err| {
             log.warn("failed to spawn journal thread for '{s}': {t}", .{ spec.name, err });
             continue;
         };
-        try journal_threads.append(allocator, th);
+        journal_threads.appendAssumeCapacity(th);
         log.info("journal source '{s}' tracking unit pattern '{s}'", .{ spec.name, spec.pattern });
     }
 
@@ -238,6 +241,7 @@ pub fn run(
     // failure and surface it via the exit code after cleanup completes.
     var watcher_failed = false;
     installStopHandler(&w.stop_flag);
+    defer uninstallStopHandler();
     w.run() catch |err| {
         log.err("watcher exited unexpectedly: {t}", .{err});
         watcher_failed = true;
@@ -276,6 +280,21 @@ fn installStopHandler(flag: *std.atomic.Value(bool)) void {
     };
     std.posix.sigaction(.TERM, &act, null);
     std.posix.sigaction(.INT, &act, null);
+}
+
+/// Restores default signal dispositions before `w.stop_flag` goes out of
+/// scope or is invalidated by `w.deinit()`, so a late signal cannot write
+/// through a dangling pointer.
+fn uninstallStopHandler() void {
+    if (comptime builtin.os.tag == .windows) return;
+    const dfl: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.DFL },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.TERM, &dfl, null);
+    std.posix.sigaction(.INT, &dfl, null);
+    stop_flag_for_signals = null;
 }
 
 fn runServer(srv: *server.Server) void {

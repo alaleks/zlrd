@@ -77,11 +77,13 @@ pub const Dispatcher = struct {
             // for every release until CI started running the tests there.
             // The caller only prints the error name; without the path a
             // unit with an unwritable log dir just says "permission denied".
-            file = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .read = true }) catch |err| {
+            const opened = std.Io.Dir.cwd().createFile(io, path, .{ .truncate = false, .read = true }) catch |err| {
                 std.log.scoped(.zlrd_alert).err("--alert-file {s}: {t}", .{ path, err });
                 return err;
             };
-            offset = try file.?.length(io);
+            errdefer opened.close(io);
+            offset = try opened.length(io);
+            file = opened;
         }
         return .{
             .io = io,
@@ -137,32 +139,47 @@ pub const Dispatcher = struct {
             .stop => {},
         }
 
-        // Stack traces can run up to ~4 KiB; budget the payload accordingly.
-        var buf: [8192]u8 = undefined;
-        var stamped: [8192 + max_host_bytes]u8 = undefined;
-        const payload = stampHost(&stamped, self.sinks.host_id, formatServiceEventJson(&buf, event, now_ms) catch return) catch return;
+        // Stack traces run up to 4 KiB; 16 KiB leaves headroom for JSON
+        // escaping. If a pathological control-heavy trace still overflows,
+        // retry with a bounded trace so the crash is never silently dropped.
+        var buf: [16 * 1024]u8 = undefined;
+        var stamped: [16 * 1024 + max_host_bytes]u8 = undefined;
+        const rendered = formatServiceEventJson(&buf, event, now_ms) catch blk: {
+            var trimmed = event;
+            trimmed.stack_trace = trimmed.stack_trace[0..@min(trimmed.stack_trace.len, 2048)];
+            trimmed.detail = trimmed.detail[0..@min(trimmed.detail.len, 256)];
+            break :blk formatServiceEventJson(&buf, trimmed, now_ms) catch null;
+        };
+        const payload: ?[]const u8 = if (rendered) |r|
+            stampHost(&stamped, self.sinks.host_id, r) catch null
+        else
+            null;
 
         // `.crash` is the only durability-critical kind here — `stop` and
         // `restart` are housekeeping that don't justify a per-record fsync.
         const sync_to_disk = event.kind == .crash;
 
-        if (self.sinks.stderr) self.writeStderr(payload);
-        if (self.file != null) self.writeFile(payload, sync_to_disk);
-        self.fanOut(payload, .{
-            .event = switch (event.kind) {
-                .crash => .service_crash,
-                .stop => .service_stop,
-                .restart => .service_restart,
-            },
-            .subject = event.service_name,
-            .source = event.file_path,
-            .marker = event.marker,
-            .detail = event.detail,
-            .trace = event.stack_trace,
-            .pid = event.pid,
-            .crash_count = event.crash_count,
-            .restart_count = event.restart_count,
-        });
+        if (payload) |p| {
+            if (self.sinks.stderr) self.writeStderr(p);
+            if (self.file != null) self.writeFile(p, sync_to_disk);
+            self.fanOut(p, .{
+                .event = switch (event.kind) {
+                    .crash => .service_crash,
+                    .stop => .service_stop,
+                    .restart => .service_restart,
+                },
+                .subject = event.service_name,
+                .source = event.file_path,
+                .marker = event.marker,
+                .detail = event.detail,
+                .trace = event.stack_trace,
+                .pid = event.pid,
+                .crash_count = event.crash_count,
+                .restart_count = event.restart_count,
+            });
+        } else {
+            std.log.scoped(.zlrd_alert).warn("service alert for '{s}' exceeded format buffer; skipping JSON sinks", .{event.service_name});
+        }
         if (self.store) |st| st.record(.{
             .ts_ms = now_ms,
             .kind = rule_kind.label(),
@@ -197,28 +214,38 @@ pub const Dispatcher = struct {
             .panic_prev_boot => .panic,
         });
 
-        var buf: [512]u8 = undefined;
-        var stamped: [512 + max_host_bytes]u8 = undefined;
-        const payload = stampHost(&stamped, self.sinks.host_id, kernel.formatEventJson(&buf, event, now_ms) catch return) catch return;
+        // `comm[16]` + `detail[128]` can expand up to 6x under `\u00XX` JSON
+        // escaping (~970 bytes); 2 KiB covers every possible kernel event.
+        var buf: [2048]u8 = undefined;
+        var stamped: [2048 + max_host_bytes]u8 = undefined;
+        const rendered = kernel.formatEventJson(&buf, event, now_ms) catch null;
+        const payload: ?[]const u8 = if (rendered) |r|
+            stampHost(&stamped, self.sinks.host_id, r) catch null
+        else
+            null;
 
         const comm = event.comm[0..event.comm_len];
         const detail = event.detail[0..event.detail_len];
 
-        if (self.sinks.stderr) self.writeStderr(payload);
-        // Every kernel event is durability-critical — the next instant may
-        // be a panic that takes the box down.
-        if (self.file != null) self.writeFile(payload, true);
-        self.fanOut(payload, .{
-            .event = switch (event.kind) {
-                .oom => .kernel_oom,
-                .segfault => .kernel_segfault,
-                .panic_prev_boot => .kernel_panic,
-            },
-            .subject = comm,
-            .source = event.source.label(),
-            .detail = detail,
-            .pid = event.pid,
-        });
+        if (payload) |p| {
+            if (self.sinks.stderr) self.writeStderr(p);
+            // Every kernel event is durability-critical — the next instant may
+            // be a panic that takes the box down.
+            if (self.file != null) self.writeFile(p, true);
+            self.fanOut(p, .{
+                .event = switch (event.kind) {
+                    .oom => .kernel_oom,
+                    .segfault => .kernel_segfault,
+                    .panic_prev_boot => .kernel_panic,
+                },
+                .subject = comm,
+                .source = event.source.label(),
+                .detail = detail,
+                .pid = event.pid,
+            });
+        } else {
+            std.log.scoped(.zlrd_alert).warn("kernel alert for '{s}' exceeded format buffer; skipping JSON sinks", .{comm});
+        }
         if (self.store) |st| st.record(.{
             .ts_ms = now_ms,
             .kind = rule_kind.label(),
@@ -236,35 +263,49 @@ pub const Dispatcher = struct {
     pub fn dispatch(self: *Dispatcher, fired: rules.Fired, now_ms: i64) void {
         self.metrics.observeAlert(fired.kind);
 
-        // Render once into a stack buffer, reuse for all sinks. 2 KiB covers
-        // the per-line cap we already enforce upstream.
-        var buf: [2048]u8 = undefined;
-        var stamped: [2048 + max_host_bytes]u8 = undefined;
-        const payload = stampHost(&stamped, self.sinks.host_id, formatAlert(&buf, fired, now_ms) catch return) catch return;
+        // Render once into a stack buffer, reuse for all sinks. 16 KiB covers
+        // the 8 KiB upstream line cap plus typical JSON escaping; if a
+        // control-heavy line still overflows, retry with a truncated line so
+        // the alert is never silently dropped.
+        var buf: [16 * 1024]u8 = undefined;
+        var stamped: [16 * 1024 + max_host_bytes]u8 = undefined;
+        const rendered = formatAlert(&buf, fired, now_ms) catch blk: {
+            var trimmed = fired;
+            trimmed.line = trimmed.line[0..@min(trimmed.line.len, 2048)];
+            break :blk formatAlert(&buf, trimmed, now_ms) catch null;
+        };
+        const payload: ?[]const u8 = if (rendered) |r|
+            stampHost(&stamped, self.sinks.host_id, r) catch null
+        else
+            null;
 
         // Rule alerts (error_rate, regex, first_seen, silence) don't earn
         // an fsync — they're statistical, not crash forensics. Skipping
         // the sync keeps the watcher thread unblocked under bursty match
         // rates on slow filesystems (NFS, etc.).
-        if (self.sinks.stderr) self.writeStderr(payload);
-        if (self.file != null) self.writeFile(payload, false);
-        self.fanOut(payload, .{
-            .event = switch (fired.kind) {
-                .error_rate => .error_rate,
-                .regex => .regex,
-                .first_seen => .first_seen,
-                .silence => .silence,
-                // Lifecycle and kernel kinds arrive through their own
-                // entry points and never reach a `Fired`.
-                else => .error_rate,
-            },
-            .subject = fired.rule_id,
-            .source = fired.file_path,
-            .detail = fired.line,
-            .observed = fired.observed_count,
-            .threshold = fired.threshold_count,
-            .window_ms = fired.threshold_window_ms,
-        });
+        if (payload) |p| {
+            if (self.sinks.stderr) self.writeStderr(p);
+            if (self.file != null) self.writeFile(p, false);
+            self.fanOut(p, .{
+                .event = switch (fired.kind) {
+                    .error_rate => .error_rate,
+                    .regex => .regex,
+                    .first_seen => .first_seen,
+                    .silence => .silence,
+                    // Lifecycle and kernel kinds arrive through their own
+                    // entry points and never reach a `Fired`.
+                    else => .error_rate,
+                },
+                .subject = fired.rule_id,
+                .source = fired.file_path,
+                .detail = fired.line,
+                .observed = fired.observed_count,
+                .threshold = fired.threshold_count,
+                .window_ms = fired.threshold_window_ms,
+            });
+        } else {
+            std.log.scoped(.zlrd_alert).warn("rule alert '{s}' exceeded format buffer; skipping JSON sinks", .{fired.rule_id});
+        }
         if (self.store) |st| st.record(.{
             .ts_ms = now_ms,
             .kind = fired.kind.label(),
@@ -321,11 +362,8 @@ pub const Dispatcher = struct {
         const f = self.file orelse return;
 
         // Combine payload + newline into a single buffer so the write is one
-        // syscall. The previous version did payload-then-newline; a transient
-        // error between the two left a 1-byte gap that broke downstream
-        // JSONL readers. 16 KiB is comfortably larger than every render
-        // buffer the dispatchers use (8 KiB max for service events).
-        var combined: [16 * 1024]u8 = undefined;
+        // syscall. 20 KiB exceeds the 16 KiB render buffer + max_host_bytes + 1.
+        var combined: [20 * 1024]u8 = undefined;
         if (payload.len + 1 > combined.len) {
             // Should never fire in practice — the biggest renderer (service
             // events) writes into an 8 KiB buffer, well under this cap. But
@@ -709,4 +747,48 @@ test "concurrent dispatch produces whole records, never interleaved" {
         lines += 1;
     }
     try testing.expectEqual(@as(usize, threads_n * per_thread), lines);
+}
+
+test "dispatch: large 4 KiB JSON line and control-heavy kernel event are not dropped" {
+    const allocator = testing.allocator;
+    const io = std.Options.debug_io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [128]u8 = undefined;
+    const file_path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}/large.jsonl", .{tmp.sub_path});
+
+    var m = metrics.Metrics.init(0);
+    var d = try Dispatcher.init(io, .{
+        .stderr = false,
+        .file_path = file_path,
+        .webhooks = &.{},
+        .webhook_headers = &.{},
+        .host_id = "host-1",
+    }, &m, false);
+    defer d.deinit();
+
+    var big_line: [4096]u8 = @splat('"');
+    d.dispatch(.{
+        .kind = .regex,
+        .rule_id = "big",
+        .line = &big_line,
+        .file_path = "app.log",
+        .threshold_count = 1,
+        .threshold_window_ms = 1000,
+        .observed_count = 1,
+    }, 10);
+
+    var ctrl_detail: [128]u8 = @splat(0x01);
+    d.dispatchKernel(kernel.makeEvent(.oom, .kmsg, 42, "java", &ctrl_detail), 20);
+
+    const contents = try std.Io.Dir.cwd().readFileAlloc(io, file_path, allocator, .limited(64 * 1024));
+    defer allocator.free(contents);
+    var lines: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, contents, '\n');
+    while (it.next()) |line| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+        defer parsed.deinit();
+        lines += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), lines);
 }
