@@ -2,13 +2,9 @@
 //!
 //! Two problems this solves that a hard-coded escape table cannot:
 //!
-//! **Unknown background.** A terminal never tells us reliably whether it is
-//! light or dark, and the same palette has to be legible on both. There is a
-//! hard ceiling here: a foreground colour readable on both #ffffff and a
-//! near-black background must sit in a narrow luminance band, and the best
-//! achievable contrast against both is ~4.16:1. The palette below is tuned to
-//! that optimum (≈4.2:1 on white, ≈4.5:1 on GitHub-dark, ≥3.9:1 on VS Code
-//! dark and Solarized Light) instead of assuming a dark terminal.
+//! **Unknown background.** Terminal background detection is unreliable.
+//! We select a light or dark palette using the theme flag or environment,
+//! then default to dark if neither gives us a background hint.
 //!
 //! Level badges sidestep the problem entirely: they carry an explicit
 //! background *and* foreground, so their legibility depends only on the pair,
@@ -93,10 +89,7 @@ pub const Palette = struct {
     /// Search hit. A background/foreground pair rather than a bright
     /// foreground, so it stands out regardless of the terminal's theme.
     ///
-    /// Teal, and deliberately not in any level badge's hue. It used to be
-    /// orange, which sat between the Warn and Error badges and read as "this
-    /// line is bad" rather than "this is what you searched for" — and in the
-    /// 16-colour palette it was byte-for-byte the same escape as Warn.
+    /// A pale fill with dark text distinguishes matches from level badges.
     match_on: []const u8,
 
     /// Level badges, indexed by `@intFromEnum(flags.Level)`. Each entry is
@@ -152,18 +145,6 @@ pub const Theme = struct {
 };
 
 // ─── Palettes ─────────────────────────────────────────────────────────────
-//
-// Truecolor values and their contrast against four common backgrounds
-// (white / GitHub-dark #0d1117 / VS Code dark #1e1e1e / Solarized Light):
-//
-//   muted    #7b7b7b   4.23  4.47  3.94  3.92
-//   key      #1974fc   4.25  4.46  3.93  3.94
-//   string   #188796   4.25  4.46  3.93  3.94
-//   number   #a34bfb   4.24  4.47  3.93  3.93
-//   bool     #038f19   4.25  4.46  3.93  3.94
-//
-// All clear the 3:1 WCAG threshold for UI components on every one of them;
-// the previous GitHub-dark palette scored 1.18–3.08 against white.
 
 const esc = "\x1b[";
 
@@ -198,17 +179,13 @@ const Chroma = struct {
     bool_null: u24,
 };
 
-/// Tuned for a dark terminal background: every colour clears 4.5:1 against
-/// Nord (#2e3440), the lightest dark theme in common use, and 5.1:1 against
-/// One Dark (#282c34), with restrained chroma so text stays calm rather than
-/// glaring on dark displays. Unusable on white by design — that is what the
-/// light set below is for.
+/// Muted colours for dense JSON, with at least 4.5:1 contrast on Nord (#2e3440).
 const dark_chroma: Chroma = .{
     .muted = 0x9d9d9d,
-    .key = 0x809dd5,
-    .string = 0x4aaca3,
-    .number = 0xb88cd4,
-    .bool_null = 0x62ae69,
+    .key = 0x8c9cbe,
+    .string = 0x77a59e,
+    .number = 0xac93b7,
+    .bool_null = 0x83a47e,
 };
 
 /// Tuned for a white or near-white background: every colour clears 7:1
@@ -221,11 +198,8 @@ const light_chroma: Chroma = .{
     .bool_null = 0x006503,
 };
 
-/// The xterm-256 cube is coarse where these colours live, so each index is
-/// the closest one that still clears 4.5:1 against the background the set is
-/// for. Two hand-picks: the nearest index to the light `string` came out
-/// blue enough (hue 202°) to be mistaken for `key` (207°), so it is pinned
-/// to a true teal at 180°, and Info's green would otherwise land on a teal.
+/// xterm-256 approximations that keep at least 4.5:1 contrast on their
+/// target backgrounds and distinguish keys from strings.
 const Indices = struct {
     muted: u8,
     key: u8,
@@ -234,13 +208,14 @@ const Indices = struct {
     bool_null: u8,
 };
 
-const dark_indices: Indices = .{ .muted = 247, .key = 110, .string = 73, .number = 176, .bool_null = 71 };
+const dark_indices: Indices = .{ .muted = 247, .key = 247, .string = 109, .number = 174, .bool_null = 108 };
 const light_indices: Indices = .{ .muted = 240, .key = 19, .string = 23, .number = 57, .bool_null = 22 };
 
 /// Off-white badge text avoids harsh pure-white bloom on dark backgrounds
 /// while keeping 6.4:1–8.0:1 contrast against every badge fill.
 const badge_fg: u24 = 0xeceff4;
-const match_badge_bg: u24 = 0x1e5a61;
+const match_badge_bg: u24 = 0xc2b6e3;
+const match_badge_fg: u24 = 0x29233a;
 const level_badge_bgs = [7]u24{
     0x4c5259, // Trace
     0x1e528e, // Debug
@@ -295,7 +270,7 @@ fn truecolorPalette(comptime c: Chroma) Palette {
         .json_number = fg(c.number),
         .json_bool_null = fg(c.bool_null),
         .json_punct = esc ++ "2m",
-        .match_on = badge(match_badge_bg, badge_fg),
+        .match_on = badge(match_badge_bg, match_badge_fg),
         .level = level_badges,
     };
 }
@@ -314,7 +289,7 @@ fn ansi256Palette(comptime c: Indices) Palette {
         .json_number = idx(c.number),
         .json_bool_null = idx(c.bool_null),
         .json_punct = esc ++ "2m",
-        .match_on = esc ++ "48;5;23m" ++ esc ++ "38;5;255m",
+        .match_on = esc ++ "48;5;146m" ++ esc ++ "38;5;17m",
         .level = ansi256_level_badges,
     };
 }
@@ -341,7 +316,7 @@ const ansi16_palette: Palette = .{
     .json_number = esc ++ "35m",
     .json_bool_null = esc ++ "32m",
     .json_punct = esc ++ "2m",
-    .match_on = esc ++ "46m" ++ esc ++ "30m",
+    .match_on = esc ++ "47m" ++ esc ++ "30m",
     .level = .{
         esc ++ "100m" ++ esc ++ "97m",
         esc ++ "44m" ++ esc ++ "97m",
@@ -775,14 +750,14 @@ test "each palette clears 4.5:1 on the backgrounds it is for" {
     }
 }
 
-test "level badges keep foreground legible on their own background" {
+test "level badges and search hits keep foreground legible on their own background" {
     // Badges carry their own background, so unlike the foreground colours
     // above they are free to clear the full 4.5:1 — and must, since the
     // level is the one token a reader scans for.
     for (level_badge_bgs) |bg| {
         try std.testing.expect(contrastRatio(badge_fg, bg) >= 4.5);
     }
-    try std.testing.expect(contrastRatio(badge_fg, match_badge_bg) >= 4.5);
+    try std.testing.expect(contrastRatio(match_badge_fg, match_badge_bg) >= 4.5);
 }
 
 /// Hue angle in degrees, 0–360.
