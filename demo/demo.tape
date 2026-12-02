@@ -18,52 +18,58 @@
 # two things the recording exists to show.
 
 Output ../.github/demo.gif
+Output ../.github/demo.mp4
 
-Set FontSize 18
+Set FontSize 17
 Set Width 1200
-Set Height 780
+Set Height 760
 Set Padding 24
+Set Framerate 24
 Set Theme "Builtin Dark"
-Set TypingSpeed 40ms
+Set TypingSpeed 35ms
 
 Hide
 Type "clear"
 Enter
 Show
 
-# ── 1. What a log looks like with no help ────────────────────────────────
-# The contrast with the next frame is the whole pitch, so lead with the raw
-# file. Three formats in one file is the normal case, not a contrived one.
+# ── 1. What a mixed-format log looks like with no help ────────────────────
 Type "cat sample.log"
 Enter
-Sleep 3s
+Sleep 2.5s
 
 Type "clear"
 Enter
-Sleep 400ms
+Sleep 300ms
 
-# ── 2. The same twelve lines, read by zlrd ───────────────────────────────
-# Levels highlighted, JSON inside the message expanded into its own block.
+# ── 2. Instant clarity: JSON hierarchy, logfmt colours, expanded payload ──
 Type "zlrd sample.log"
-Enter
-Sleep 5s
-
-Type "clear"
-Enter
-Sleep 400ms
-
-# ── 3. Filtering by level across all three formats ───────────────────────
-# grep would find only the JSON error here; the bracketed and logfmt ones
-# are invisible to it. Seeing all three in the output is the point.
-Type "zlrd -l error sample.log"
 Enter
 Sleep 4s
 
 Type "clear"
 Enter
-Sleep 400ms
+Sleep 300ms
 
-# ── 4. Ten thousand lines collapsed into what actually happened ──────────
+# ── 3. Search across raw lines and inside expanded nested JSON ────────────
+Type 'zlrd -s "charge" sample.log'
+Enter
+Sleep 4s
+
+Type "clear"
+Enter
+Sleep 300ms
+
+# ── 4. Level filter across JSON, [ERROR], and logfmt in one command ───────
+Type "zlrd -l error sample.log"
+Enter
+Sleep 3.5s
+
+Type "clear"
+Enter
+Sleep 300ms
+
+# ── 5. Ten thousand noisy lines collapsed into six root causes ────────────
 Type "zlrd -a -m normalized repeat.log"
 Enter
-Sleep 5s
+Sleep 4.5s

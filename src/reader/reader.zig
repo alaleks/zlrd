@@ -800,9 +800,12 @@ pub const LevelCounter = struct {
     pub fn print(self: LevelCounter, out: *Out) void {
         if (self.total == 0) return;
         const levels = [_]flags.Level{ .Trace, .Debug, .Info, .Warn, .Error, .Fatal, .Panic };
+        var first = true;
         for (levels) |lvl| {
             const n = self.counts[@backingInt(lvl)];
             if (n == 0) continue;
+            if (!first) out.write(" ");
+            first = false;
             out.write(out.theme.levelStyle(lvl));
             out.write(" ");
             writeUpperPadded(out, @tagName(lvl), 5);

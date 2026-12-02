@@ -6,9 +6,9 @@
 //! We select a light or dark palette using the theme flag or environment,
 //! then default to dark if neither gives us a background hint.
 //!
-//! Level badges sidestep the problem entirely: they carry an explicit
-//! background *and* foreground, so their legibility depends only on the pair,
-//! never on the terminal's theme.
+//! Level badges carry an explicit soft-tinted background *and* bold coloured
+//! foreground, tuned per theme (deep tints on dark, soft pastels on light) so
+//! they read as crisp status pills without heavy white-on-solid bloom.
 //!
 //! **Unknown colour depth.** 24-bit `38;2;r;g;b` is not universal — older
 //! terminals, `screen`, and plain Windows consoles either ignore it or print
@@ -193,24 +193,25 @@ const Chroma = struct {
 };
 
 /// Balanced cool/warm colours for dense JSON, with at least 4.5:1 contrast on
-/// Nord (#2e3440). Keys sit slightly calmer than strings and numbers so data
-/// stands ahead of metadata.
+/// Nord (#2e3440). Keys sit in calm blue, strings in soft warm sand (so green
+/// stays reserved for INFO badges), numbers in crisp cyan, and booleans/null in
+/// lavender — every pair stays >= 40° apart in hue.
 const dark_chroma: Chroma = .{
     .muted = 0x9d9d9d,
-    .key = 0x7da6d8,
-    .string = 0x7ec699,
-    .number = 0xe0af68,
-    .bool_null = 0xb896e0,
+    .key = 0x8aa4eb,
+    .string = 0xd4c47c,
+    .number = 0x64c8cb,
+    .bool_null = 0xc696e8,
     .err = 0xf28b82,
 };
 
-/// Tuned for a white or near-white background: every colour clears 5.6:1
-/// against Solarized Light (#fdf6e3) and 6.2:1 against #ffffff.
+/// Tuned for a white or near-white background: every colour clears 5.5:1
+/// against Solarized Light (#fdf6e3) and 6.0:1 against #ffffff.
 const light_chroma: Chroma = .{
     .muted = 0x565656,
-    .key = 0x0047d7,
-    .string = 0x00635a,
-    .number = 0x9a4d00,
+    .key = 0x1d4ed8,
+    .string = 0x7c5800,
+    .number = 0x00686c,
     .bool_null = 0x7b1fa2,
     .err = 0xb91c1c,
 };
@@ -226,45 +227,72 @@ const Indices = struct {
     err: u8,
 };
 
-const dark_indices: Indices = .{ .muted = 247, .key = 110, .string = 114, .number = 179, .bool_null = 140, .err = 210 };
-const light_indices: Indices = .{ .muted = 240, .key = 25, .string = 23, .number = 130, .bool_null = 91, .err = 124 };
+const dark_indices: Indices = .{ .muted = 247, .key = 111, .string = 186, .number = 80, .bool_null = 140, .err = 210 };
+const light_indices: Indices = .{ .muted = 240, .key = 25, .string = 94, .number = 23, .bool_null = 91, .err = 124 };
 
-/// Off-white badge text avoids harsh pure-white bloom on dark backgrounds
-/// while keeping 6.4:1–8.0:1 contrast against every badge fill.
-const badge_fg: u24 = 0xeceff4;
+const BadgePair = struct {
+    bg: u24,
+    fg: u24,
+};
+
+fn buildBadges(comptime pairs: [7]BadgePair) [7][]const u8 {
+    var out: [7][]const u8 = undefined;
+    for (pairs, 0..) |pair, i| {
+        out[i] = badge(pair.bg, pair.fg);
+    }
+    return out;
+}
+
 const match_badge_bg: u24 = 0xe3c368;
 const match_badge_fg: u24 = 0x1f1a0a;
-const level_badge_bgs = [7]u24{
-    0x4c5259, // Trace
-    0x1e528e, // Debug
-    0x1f5e3b, // Info
-    0x764c14, // Warn
-    0x9b2c2c, // Error
-    0x7b226a, // Fatal
-    0x7b226a, // Panic
+
+/// Soft-tinted dark pills with bold accent text (GitHub/Linear badge style).
+/// Keeps bold emphasis (`\x1b[1m`) while avoiding the heavy optical bloom of
+/// bright white text on saturated solid fills. Green stays exclusively on INFO
+/// while JSON/logfmt strings use warm sand. Every pair clears 6.0:1.
+const dark_level_badge_pairs = [7]BadgePair{
+    .{ .bg = 0x2d323b, .fg = 0xb4bcc8 }, // Trace
+    .{ .bg = 0x1b2c44, .fg = 0x8ab4f8 }, // Debug
+    .{ .bg = 0x153522, .fg = 0x68d486 }, // Info
+    .{ .bg = 0x3d2612, .fg = 0xf0ad5b }, // Warn
+    .{ .bg = 0x421d20, .fg = 0xf28b82 }, // Error
+    .{ .bg = 0x3e1b39, .fg = 0xe89be0 }, // Fatal
+    .{ .bg = 0x3e1b39, .fg = 0xe89be0 }, // Panic
 };
 
-/// Badge backgrounds carry soft-white text at 6.4:1–8.0:1, so they read on
-/// any terminal theme — they bring their own background, which is exactly
-/// why they are shared between the light and dark palettes untouched.
-const level_badges = [7][]const u8{
-    badge(level_badge_bgs[0], badge_fg), // Trace
-    badge(level_badge_bgs[1], badge_fg), // Debug
-    badge(level_badge_bgs[2], badge_fg), // Info
-    badge(level_badge_bgs[3], badge_fg), // Warn
-    badge(level_badge_bgs[4], badge_fg), // Error
-    badge(level_badge_bgs[5], badge_fg), // Fatal
-    badge(level_badge_bgs[6], badge_fg), // Panic
+/// Soft pastel pills with deep bold text for light terminals. Every pair
+/// clears 5.5:1 while blending cleanly with white and Solarized Light.
+const light_level_badge_pairs = [7]BadgePair{
+    .{ .bg = 0xe6e9ef, .fg = 0x47505c }, // Trace
+    .{ .bg = 0xdce8fc, .fg = 0x1449a8 }, // Debug
+    .{ .bg = 0xd7f2e3, .fg = 0x115e38 }, // Info
+    .{ .bg = 0xfae8c8, .fg = 0x7d4200 }, // Warn
+    .{ .bg = 0xfadad8, .fg = 0xa61c1c }, // Error
+    .{ .bg = 0xf5d8f2, .fg = 0x7c1c75 }, // Fatal
+    .{ .bg = 0xf5d8f2, .fg = 0x7c1c75 }, // Panic
 };
 
-const ansi256_level_badges = [7][]const u8{
-    esc ++ "1m" ++ esc ++ "48;5;59m" ++ esc ++ "38;5;255m",
-    esc ++ "1m" ++ esc ++ "48;5;24m" ++ esc ++ "38;5;255m",
-    esc ++ "1m" ++ esc ++ "48;5;22m" ++ esc ++ "38;5;255m",
-    esc ++ "1m" ++ esc ++ "48;5;94m" ++ esc ++ "38;5;255m",
-    esc ++ "1m" ++ esc ++ "48;5;88m" ++ esc ++ "38;5;255m",
-    esc ++ "1m" ++ esc ++ "48;5;89m" ++ esc ++ "38;5;255m",
-    esc ++ "1m" ++ esc ++ "48;5;89m" ++ esc ++ "38;5;255m",
+const dark_level_badges = buildBadges(dark_level_badge_pairs);
+const light_level_badges = buildBadges(light_level_badge_pairs);
+
+const ansi256_dark_level_badges = [7][]const u8{
+    esc ++ "1m" ++ esc ++ "48;5;236m" ++ esc ++ "38;5;250m",
+    esc ++ "1m" ++ esc ++ "48;5;17m" ++ esc ++ "38;5;111m",
+    esc ++ "1m" ++ esc ++ "48;5;22m" ++ esc ++ "38;5;157m",
+    esc ++ "1m" ++ esc ++ "48;5;58m" ++ esc ++ "38;5;222m",
+    esc ++ "1m" ++ esc ++ "48;5;52m" ++ esc ++ "38;5;210m",
+    esc ++ "1m" ++ esc ++ "48;5;53m" ++ esc ++ "38;5;218m",
+    esc ++ "1m" ++ esc ++ "48;5;53m" ++ esc ++ "38;5;218m",
+};
+
+const ansi256_light_level_badges = [7][]const u8{
+    esc ++ "1m" ++ esc ++ "48;5;254m" ++ esc ++ "38;5;239m",
+    esc ++ "1m" ++ esc ++ "48;5;189m" ++ esc ++ "38;5;25m",
+    esc ++ "1m" ++ esc ++ "48;5;194m" ++ esc ++ "38;5;22m",
+    esc ++ "1m" ++ esc ++ "48;5;223m" ++ esc ++ "38;5;94m",
+    esc ++ "1m" ++ esc ++ "48;5;224m" ++ esc ++ "38;5;124m",
+    esc ++ "1m" ++ esc ++ "48;5;225m" ++ esc ++ "38;5;89m",
+    esc ++ "1m" ++ esc ++ "48;5;225m" ++ esc ++ "38;5;89m",
 };
 
 fn idx(comptime i: u8) []const u8 {
@@ -274,7 +302,7 @@ fn idx(comptime i: u8) []const u8 {
 /// `text` is the terminal's *default* foreground in both palettes, not a
 /// fixed colour: whatever the user chose is legible on their own background
 /// by construction, which no value we pick can guarantee.
-fn truecolorPalette(comptime c: Chroma) Palette {
+fn truecolorPalette(comptime c: Chroma, comptime badges: [7][]const u8) Palette {
     return .{
         .reset = esc ++ "0m",
         .clear_eol = esc ++ "K",
@@ -294,11 +322,11 @@ fn truecolorPalette(comptime c: Chroma) Palette {
         .json_bool_null = fg(c.bool_null),
         .json_punct = esc ++ "2m",
         .match_on = badge(match_badge_bg, match_badge_fg),
-        .level = level_badges,
+        .level = badges,
     };
 }
 
-fn ansi256Palette(comptime c: Indices) Palette {
+fn ansi256Palette(comptime c: Indices, comptime badges: [7][]const u8) Palette {
     return .{
         .reset = esc ++ "0m",
         .clear_eol = esc ++ "K",
@@ -318,14 +346,14 @@ fn ansi256Palette(comptime c: Indices) Palette {
         .json_bool_null = idx(c.bool_null),
         .json_punct = esc ++ "2m",
         .match_on = esc ++ "1m" ++ esc ++ "48;5;221m" ++ esc ++ "38;5;16m",
-        .level = ansi256_level_badges,
+        .level = badges,
     };
 }
 
-const truecolor_dark_palette: Palette = truecolorPalette(dark_chroma);
-const truecolor_light_palette: Palette = truecolorPalette(light_chroma);
-const ansi256_dark_palette: Palette = ansi256Palette(dark_indices);
-const ansi256_light_palette: Palette = ansi256Palette(light_indices);
+const truecolor_dark_palette: Palette = truecolorPalette(dark_chroma, dark_level_badges);
+const truecolor_light_palette: Palette = truecolorPalette(light_chroma, light_level_badges);
+const ansi256_dark_palette: Palette = ansi256Palette(dark_indices, ansi256_dark_level_badges);
+const ansi256_light_palette: Palette = ansi256Palette(light_indices, ansi256_light_level_badges);
 
 /// The 16 ANSI colours are remapped by every terminal theme, so exact hues are
 /// out of our hands here. What we *can* guarantee is that we never pick the
@@ -747,9 +775,9 @@ test "the two palettes really are different tables" {
     const d = Theme.forMode(.truecolor, Glyphs.ascii, .dark);
     const l = Theme.forMode(.truecolor, Glyphs.ascii, .light);
     try testing.expect(!std.mem.eql(u8, d.palette.json_key, l.palette.json_key));
-    // Level badges are shared on purpose: they carry their own background,
-    // so they need no per-background variant.
-    for (d.palette.level, l.palette.level) |a, b| try testing.expectEqualStrings(a, b);
+    // Soft-tinted level badges adapt to the terminal background (deep tints on
+    // dark, soft pastels on light) so they stay subtle instead of glaring.
+    for (d.palette.level, l.palette.level) |a, b| try testing.expect(!std.mem.eql(u8, a, b));
     try testing.expectEqualStrings(d.palette.match_on, l.palette.match_on);
 }
 
@@ -799,11 +827,21 @@ test "each palette clears 4.5:1 on the backgrounds it is for" {
 
 test "level badges and search hits keep foreground legible on their own background" {
     // Badges carry their own background, so unlike the foreground colours
-    // above they are free to clear the full 4.5:1 — and must, since the
+    // above they are free to clear well above 4.5:1 — and must, since the
     // level is the one token a reader scans for.
-    for (level_badge_bgs) |bg| {
-        try std.testing.expect(contrastRatio(badge_fg, bg) >= 4.5);
+    for (dark_level_badge_pairs) |pair| {
+        try std.testing.expect(contrastRatio(pair.fg, pair.bg) >= 5.5);
     }
+    for (light_level_badge_pairs) |pair| {
+        try std.testing.expect(contrastRatio(pair.fg, pair.bg) >= 5.5);
+    }
+    // INFO sits next to JSON/logfmt strings on almost every line; keep its hue
+    // clearly separated from `dark_chroma.string` and `DEBUG`.
+    const info_hue = hueDegrees(dark_level_badge_pairs[@backingInt(flags.Level.Info)].fg);
+    const string_hue = hueDegrees(dark_chroma.string);
+    const debug_hue = hueDegrees(dark_level_badge_pairs[@backingInt(flags.Level.Debug)].fg);
+    try std.testing.expect(@abs(info_hue - string_hue) >= 35.0);
+    try std.testing.expect(@abs(debug_hue - info_hue) >= 35.0);
     try std.testing.expect(contrastRatio(match_badge_fg, match_badge_bg) >= 4.5);
 }
 
