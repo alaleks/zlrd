@@ -52,6 +52,27 @@ pub const Span = struct {
     }
 };
 
+/// Byte range of a search match within a slice being rendered.
+pub const MatchRange = struct {
+    start: usize,
+    end: usize,
+};
+
+/// Semantic visual role derived from a JSON / logfmt key name so the most
+/// meaningful values stand ahead of structural metadata.
+pub const KeyRole = enum { normal, message, timestamp, err };
+
+/// Classifies a field key into its visual role.
+pub inline fn classifyKey(key: []const u8) KeyRole {
+    if (std.mem.eql(u8, key, "msg") or std.mem.eql(u8, key, "message")) return .message;
+    if (std.mem.eql(u8, key, "error") or std.mem.eql(u8, key, "err")) return .err;
+    if (std.mem.eql(u8, key, "time") or
+        std.mem.eql(u8, key, "timestamp") or
+        std.mem.eql(u8, key, "date") or
+        std.mem.eql(u8, key, "ts")) return .timestamp;
+    return .normal;
+}
+
 // ─── Validation ───────────────────────────────────────────────────────────
 
 /// Returns the byte length of the complete JSON object or array starting at
@@ -255,6 +276,18 @@ const indent_width: usize = 2;
 ///
 /// `out` is any value with `pub fn write(self: *@This(), []const u8) void`.
 pub fn writeBlock(out: anytype, th: *const theme.Theme, src: []const u8, limits: Limits) void {
+    writeBlockHighlighted(out, th, src, limits, &.{});
+}
+
+/// Same as `writeBlock`, highlighting sorted, non-overlapping byte ranges in
+/// `matches` (measured in `src` coordinates).
+pub fn writeBlockHighlighted(
+    out: anytype,
+    th: *const theme.Theme,
+    src: []const u8,
+    limits: Limits,
+    matches: []const MatchRange,
+) void {
     const p = th.palette;
 
     out.write(p.dim);
@@ -263,10 +296,16 @@ pub fn writeBlock(out: anytype, th: *const theme.Theme, src: []const u8, limits:
     out.write(th.glyphs.rule);
     out.write(p.reset);
 
-    var w: Writer(@TypeOf(out.*)) = .{ .out = out, .th = th, .limits = limits };
+    var w: Writer(@TypeOf(out.*)) = .{
+        .out = out,
+        .th = th,
+        .limits = limits,
+        .matches = matches,
+    };
     w.newline(0);
-    _ = w.value(src, 0, 0, 0);
+    _ = w.value(src, 0, 0, 0, .normal);
 
+    if (w.line_had_match) out.write(p.clear_eol);
     out.write("\n");
     out.write(p.dim);
     out.write("  ");
@@ -283,11 +322,17 @@ fn Writer(comptime Out: type) type {
         out: *Out,
         th: *const theme.Theme,
         limits: Limits,
+        matches: []const MatchRange = &.{},
+        line_had_match: bool = false,
 
         const Self = @This();
 
         fn newline(self: *Self, depth: usize) void {
             const p = self.th.palette;
+            if (self.line_had_match) {
+                self.out.write(p.clear_eol);
+                self.line_had_match = false;
+            }
             self.out.write("\n");
             self.out.write(p.dim);
             self.out.write("  ");
@@ -305,6 +350,54 @@ fn Writer(comptime Out: type) type {
             self.out.write(self.th.palette.reset);
         }
 
+        fn writeHighlightedRange(self: *Self, src: []const u8, start: usize, end: usize, color: []const u8) void {
+            const p = self.th.palette;
+            if (self.matches.len == 0) {
+                self.out.write(src[start..end]);
+                return;
+            }
+            var pos = start;
+            for (self.matches) |m| {
+                if (m.end <= pos) continue;
+                if (m.start >= end) break;
+                const seg_start = @max(pos, m.start);
+                const seg_end = @min(end, m.end);
+                if (pos < seg_start) self.out.write(src[pos..seg_start]);
+                self.out.write(p.match_on);
+                self.out.write(src[seg_start..seg_end]);
+                self.out.write(p.reset);
+                self.out.write(color);
+                self.line_had_match = true;
+                pos = seg_end;
+            }
+            if (pos < end) self.out.write(src[pos..end]);
+        }
+
+        fn writeToken(self: *Self, src: []const u8, start: usize, end: usize, color: []const u8) void {
+            self.out.write(color);
+            self.writeHighlightedRange(src, start, end, color);
+            self.out.write(self.th.palette.reset);
+        }
+
+        fn writeQuoted(self: *Self, src: []const u8, start: usize, end: usize, color: []const u8) void {
+            self.out.write(color);
+            self.out.write("\"");
+            if (end >= start + 2) {
+                self.writeHighlightedRange(src, start + 1, end - 1, color);
+            }
+            self.out.write(self.th.palette.quote_close);
+        }
+
+        fn stringColor(self: *const Self, role: KeyRole) []const u8 {
+            const p = self.th.palette;
+            return switch (role) {
+                .normal => p.json_string,
+                .message => p.text,
+                .timestamp => p.muted,
+                .err => p.json_error,
+            };
+        }
+
         /// Columns a fresh output line has already consumed before any
         /// content: the two-space margin, the gutter bar, and the space
         /// after it.
@@ -314,7 +407,7 @@ fn Writer(comptime Out: type) type {
         /// it. `depth` drives indentation and `col` carries how much of the
         /// current output line is already spent, so a container can tell
         /// whether inlining it would overflow the terminal.
-        fn value(self: *Self, src: []const u8, i_in: usize, depth: usize, col: usize) usize {
+        fn value(self: *Self, src: []const u8, i_in: usize, depth: usize, col: usize, role: KeyRole) usize {
             var i = skipWs(src, i_in);
             if (i >= src.len) return i;
             return switch (src[i]) {
@@ -322,9 +415,7 @@ fn Writer(comptime Out: type) type {
                 '[' => self.container(src, i, depth, col, ']'),
                 '"' => blk: {
                     const end = stringEnd(src, i) orelse break :blk src.len;
-                    self.out.write(self.th.palette.json_string);
-                    self.out.write(src[i..end]);
-                    self.out.write(self.th.palette.reset);
+                    self.writeQuoted(src, i, end, self.stringColor(role));
                     break :blk end;
                 },
                 else => blk: {
@@ -335,9 +426,7 @@ fn Writer(comptime Out: type) type {
                         self.th.palette.json_bool_null
                     else
                         self.th.palette.json_number;
-                    self.out.write(color);
-                    self.out.write(tok);
-                    self.out.write(self.th.palette.reset);
+                    self.writeToken(src, start, start + tok.len, color);
                     break :blk i;
                 },
             };
@@ -367,12 +456,14 @@ fn Writer(comptime Out: type) type {
 
                 // Columns spent on this output line before the value starts.
                 var value_col = gutter_cols + (depth + 1) * indent_width;
+                var val_role: KeyRole = .normal;
                 if (is_object) {
                     if (i >= src.len or src[i] != '"') break;
                     const key_end = stringEnd(src, i) orelse break;
-                    self.out.write(self.th.palette.json_key);
-                    self.out.write(src[i..key_end]);
-                    self.out.write(self.th.palette.reset);
+                    if (key_end >= i + 2) {
+                        val_role = classifyKey(src[i + 1 .. key_end - 1]);
+                    }
+                    self.writeQuoted(src, i, key_end, self.th.palette.json_key);
                     value_col += (key_end - i) + 2; // key plus `: `
                     i = skipWs(src, key_end);
                     if (i < src.len and src[i] == ':') {
@@ -382,7 +473,7 @@ fn Writer(comptime Out: type) type {
                     }
                 }
 
-                i = self.value(src, i, depth + 1, value_col);
+                i = self.value(src, i, depth + 1, value_col, val_role);
                 i = skipWs(src, i);
                 if (i < src.len and src[i] == ',') i = skipWs(src, i + 1);
                 // Guarantee termination even if called directly on malformed
@@ -779,4 +870,28 @@ test "validate rejects unquoted-key Go structs and JS object literals" {
     try testing.expectEqual(@as(?usize, null), validate("{host: web01, port: 8080}", .{}));
     try testing.expectEqual(@as(?usize, null), validate("{\"host\":\"web01\", port: 8080}", .{}));
     try testing.expectEqual(@as(?Span, null), find("INFO cfg={host: web01, port: 8080}", 0, .{}));
+}
+
+test "writeBlockHighlighted highlights matches and applies semantic field roles" {
+    const src = "{\"time\":\"2026-08-26T10:00:00Z\",\"msg\":\"charge failed\",\"error\":\"timeout\",\"endpoint\":\"/v2/charge\"}";
+    const charge_pos = std.mem.indexOf(u8, src, "charge").?;
+    const charge2_pos = std.mem.indexOfPos(u8, src, charge_pos + 1, "charge").?;
+    const matches = [_]MatchRange{
+        .{ .start = charge_pos, .end = charge_pos + 6 },
+        .{ .start = charge2_pos, .end = charge2_pos + 6 },
+    };
+
+    var sink = TestSink{};
+    defer sink.deinit();
+    const th = theme.Theme.forMode(.truecolor, theme.Glyphs.unicode, .dark);
+    writeBlockHighlighted(&sink, &th, src, .{}, &matches);
+
+    const p = th.palette;
+    const got = sink.items();
+    try testing.expect(std.mem.indexOf(u8, got, p.match_on) != null);
+    try testing.expect(std.mem.indexOf(u8, got, p.clear_eol) != null);
+    try testing.expect(std.mem.indexOf(u8, got, p.muted) != null);
+    try testing.expect(std.mem.indexOf(u8, got, p.json_error) != null);
+    try testing.expect(std.mem.indexOf(u8, got, p.text) != null);
+    try testing.expect(std.mem.indexOf(u8, got, p.json_string) != null);
 }

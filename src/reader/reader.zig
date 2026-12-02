@@ -461,13 +461,28 @@ pub const Rewrite = struct {
     truncate_at: usize,
 };
 
-/// Byte range of a search match within a line.
-const MatchRange = struct {
-    start: usize,
-    end: usize,
-};
+/// Byte range of a search match within a line. Shared with `jsonx` so
+/// expanded JSON blocks use the exact same slice type without conversion.
+const MatchRange = jsonx.MatchRange;
 
 const max_search_matches = 64;
+
+/// Borrowed search matcher passed down to expanded JSON blocks so `-s`
+/// highlights matches inside decoded payloads as well as on the raw line.
+const SearchHighlight = struct {
+    regex_list: ?*const regex.RegexList = null,
+    search_expr: ?[]const u8 = null,
+
+    fn isActive(self: SearchHighlight) bool {
+        return self.regex_list != null or self.search_expr != null;
+    }
+
+    fn find(self: SearchHighlight, text: []const u8, buf: []MatchRange) []MatchRange {
+        if (self.regex_list) |rl| return findRegexMatches(text, rl, buf);
+        if (self.search_expr) |expr| return findSearchMatches(text, expr, buf);
+        return &.{};
+    }
+};
 
 /// Inclusive date range for the `-d` filter.
 /// Both bounds are optional; a missing bound means open-ended.
@@ -530,9 +545,15 @@ pub const JsonExpander = struct {
     /// Expands raw JSON embedded in a plain-text line, searching from `from`
     /// (the end of the level token) so a bracketed prefix can't be mistaken
     /// for a payload.
-    pub fn expandPlain(self: *JsonExpander, out: *Out, line: []const u8, from: usize) void {
+    pub fn expandPlain(self: *JsonExpander, out: *Out, line: []const u8, from: usize, search: SearchHighlight) void {
         const span = jsonx.find(line, from, self.limits) orelse return;
-        jsonx.writeBlock(out, out.theme, span.slice(line), self.limits);
+        const slice = span.slice(line);
+        var match_buf: [max_search_matches]MatchRange = undefined;
+        const matches: []const MatchRange = if (out.theme.colored and search.isActive())
+            search.find(slice, &match_buf)
+        else
+            &.{};
+        jsonx.writeBlockHighlighted(out, out.theme, slice, self.limits, matches);
     }
 
     /// Length of the escaped prefix worth printing for a value that carries a
@@ -573,10 +594,15 @@ pub const JsonExpander = struct {
     /// Expands a payload carried as an escaped string value of a JSON log
     /// line — nested JSON, or protobuf wire bytes. Returns true when a block
     /// was emitted, false when the value turned out to be neither.
-    pub fn expandEscaped(self: *JsonExpander, out: *Out, value: []const u8) bool {
+    pub fn expandEscaped(self: *JsonExpander, out: *Out, value: []const u8, search: SearchHighlight) bool {
         if (jsonx.unescape(self.scratch, value)) |decoded| {
             if (jsonx.validate(decoded, self.limits) != null) {
-                jsonx.writeBlock(out, out.theme, decoded, self.limits);
+                var match_buf: [max_search_matches]MatchRange = undefined;
+                const matches: []const MatchRange = if (out.theme.colored and search.isActive())
+                    search.find(decoded, &match_buf)
+                else
+                    &.{};
+                jsonx.writeBlockHighlighted(out, out.theme, decoded, self.limits, matches);
                 return true;
             }
         }
@@ -744,18 +770,19 @@ pub const FilterState = struct {
         // `has_search_filter` and `has_regex` are mutually exclusive — `init`
         // clears the former when a pattern compiles — so both have to be
         // consulted here, exactly as `checkLine` does.
-        const matches: []const MatchRange = if (!out.theme.colored)
-            &.{}
+        const search: SearchHighlight = if (!out.theme.colored)
+            .{}
         else if (self.has_regex)
-            // The literal splitter cannot find `5\d\d` in a line, so every
-            // regex search printed without a single highlight — the filter
-            // matched and the printer had nothing to mark.
-            findRegexMatches(line, &self.regex_list, &match_buf)
+            .{ .regex_list = &self.regex_list }
         else if (self.has_search_filter)
-            findSearchMatches(line, self.search_expr.?, &match_buf)
+            .{ .search_expr = self.search_expr }
+        else
+            .{};
+        const matches: []const MatchRange = if (search.isActive())
+            search.find(line, &match_buf)
         else
             &.{};
-        printStyledLine(out, line, info, matches, self.expander);
+        printStyledLineWithSearch(out, line, info, matches, self.expander, search);
     }
 };
 
@@ -2117,6 +2144,17 @@ fn charAtIgnoreCase(line: []const u8, pos: usize, needle: []const u8) bool {
 /// syslog-style records don't visually merge; JSON output keeps the compact
 /// single-`\n` termination expected by pipeline consumers.
 fn printStyledLine(out: *Out, raw_line: []const u8, info: LineInfo, search_matches: []const MatchRange, expand: ?*JsonExpander) void {
+    printStyledLineWithSearch(out, raw_line, info, search_matches, expand, .{});
+}
+
+fn printStyledLineWithSearch(
+    out: *Out,
+    raw_line: []const u8,
+    info: LineInfo,
+    search_matches: []const MatchRange,
+    expand: ?*JsonExpander,
+    search: SearchHighlight,
+) void {
     // Strip trailing CR in coloured mode so `clear_eol` (`\x1b[K`) runs at the
     // end of the text rather than after a CR back to column 0, which would
     // wipe the entire row on CRLF logs.
@@ -2142,14 +2180,16 @@ fn printStyledLine(out: *Out, raw_line: []const u8, info: LineInfo, search_match
     }
 
     if (info.is_json) {
-        printJsonStyled(out, line, info, search_matches, expand);
+        printJsonStyledWithSearch(out, line, info, search_matches, expand, search);
+    } else if (info.format == .plain_logfmt and info.level != null and info.level_pos != null) {
+        printLogfmtStyled(out, line, info, search_matches, expand, search);
     } else if (info.level != null) {
-        printPlainTextWithLevel(out, line, info, search_matches, expand);
+        printPlainTextWithLevel(out, line, info, search_matches, expand, search);
     } else {
         writeRangeHighlightedIn(out, line, 0, line.len, search_matches, out.theme.palette.text);
         if (search_matches.len > 0) out.write(out.theme.palette.clear_eol);
         out.write("\n");
-        if (expand) |x| x.expandPlain(out, line, 0);
+        if (expand) |x| x.expandPlain(out, line, 0, search);
         out.write("\n");
     }
 }
@@ -2259,7 +2299,14 @@ fn printJsonOutputLine(out: *Out, line: []const u8, info: LineInfo) void {
 ///   2. `info.level_pos` set → REPLACE mode. Prefix muted, level bytes
 ///      replaced by the badge, suffix printed as text.
 ///   3. Neither → whole line printed as text.
-fn printPlainTextWithLevel(out: *Out, line: []const u8, info: LineInfo, search_matches: []const MatchRange, expand: ?*JsonExpander) void {
+fn printPlainTextWithLevel(
+    out: *Out,
+    line: []const u8,
+    info: LineInfo,
+    search_matches: []const MatchRange,
+    expand: ?*JsonExpander,
+    search: SearchHighlight,
+) void {
     const lvl = info.level.?;
     const p = out.theme.palette;
 
@@ -2274,7 +2321,7 @@ fn printPlainTextWithLevel(out: *Out, line: []const u8, info: LineInfo, search_m
         }
         out.write(p.clear_eol);
         out.write("\n");
-        if (expand) |x| x.expandPlain(out, line[0..truncate_at], insert_at);
+        if (expand) |x| x.expandPlain(out, line[0..truncate_at], insert_at, search);
         out.write("\n");
         return;
     }
@@ -2285,7 +2332,7 @@ fn printPlainTextWithLevel(out: *Out, line: []const u8, info: LineInfo, search_m
         if (r.end < line.len) writeRangeHighlightedIn(out, line, r.end, line.len, search_matches, p.text);
         out.write(p.clear_eol);
         out.write("\n");
-        if (expand) |x| x.expandPlain(out, line, r.end);
+        if (expand) |x| x.expandPlain(out, line, r.end, search);
         out.write("\n");
         return;
     }
@@ -2293,7 +2340,135 @@ fn printPlainTextWithLevel(out: *Out, line: []const u8, info: LineInfo, search_m
     writeRangeHighlightedIn(out, line, 0, line.len, search_matches, p.text);
     if (search_matches.len > 0) out.write(p.clear_eol);
     out.write("\n");
-    if (expand) |x| x.expandPlain(out, line, 0);
+    if (expand) |x| x.expandPlain(out, line, 0, search);
+    out.write("\n");
+}
+
+fn writeJsonPunct(out: *Out, s: []const u8) void {
+    if (s.len == 0) return;
+    out.write(out.theme.palette.json_punct);
+    out.write(s);
+    out.write(out.theme.palette.reset);
+}
+
+fn isLogfmtKey(s: []const u8) bool {
+    if (s.len == 0) return false;
+    for (s) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.' or c == '/')) return false;
+    }
+    return true;
+}
+
+fn isLogfmtNumber(s: []const u8) bool {
+    if (s.len == 0) return false;
+    var i: usize = 0;
+    if (s[0] == '-') {
+        if (s.len == 1) return false;
+        i = 1;
+    }
+    var digits: usize = 0;
+    var dots: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (isDigit(c)) {
+            digits += 1;
+        } else if (c == '.' and dots == 0) {
+            dots += 1;
+        } else {
+            return false;
+        }
+    }
+    return digits > 0;
+}
+
+fn logfmtValueColor(p: *const theme.Palette, role: jsonx.KeyRole, val: []const u8) []const u8 {
+    return switch (role) {
+        .message => p.text,
+        .timestamp => p.muted,
+        .err => p.json_error,
+        .normal => blk: {
+            if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') break :blk p.json_string;
+            if (std.mem.eql(u8, val, "true") or std.mem.eql(u8, val, "false") or std.mem.eql(u8, val, "null"))
+                break :blk p.json_bool_null;
+            if (isLogfmtNumber(val)) break :blk p.json_number;
+            break :blk p.json_string;
+        },
+    };
+}
+
+/// Writes a logfmt line (`key=value ...`) with the same visual hierarchy as
+/// JSON: calm keys, dim `=`, muted timestamps, bright `msg`/`message`, coral
+/// `error`/`err`, amber numbers, and lavender booleans.
+fn printLogfmtStyled(
+    out: *Out,
+    line: []const u8,
+    info: LineInfo,
+    search_matches: []const MatchRange,
+    expand: ?*JsonExpander,
+    search: SearchHighlight,
+) void {
+    const lvl = info.level.?;
+    const lp = info.level_pos.?;
+    const p = out.theme.palette;
+
+    var i: usize = 0;
+    while (i < line.len) {
+        if (line[i] == ' ' or line[i] == '\t') {
+            const ws_start = i;
+            while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+            writeRangeHighlighted(out, line, ws_start, i, search_matches, "");
+            continue;
+        }
+
+        const tok_start = i;
+        var eq_pos: ?usize = null;
+        while (i < line.len and line[i] != ' ' and line[i] != '\t') {
+            if (line[i] == '=' and eq_pos == null) {
+                eq_pos = i;
+                i += 1;
+                if (i < line.len and line[i] == '"') {
+                    i = if (simd.scanJsonStringEnd(line, i + 1)) |end_q| end_q + 1 else line.len;
+                    break;
+                }
+                continue;
+            }
+            i += 1;
+        }
+        const tok_end = i;
+
+        if (eq_pos) |eq| {
+            const key = line[tok_start..eq];
+            const val_start = eq + 1;
+            if (isLogfmtKey(key)) {
+                writeRangeHighlightedIn(out, line, tok_start, eq, search_matches, p.json_key);
+                writeJsonPunct(out, "=");
+
+                if (val_start == lp.start and tok_end == lp.end) {
+                    writeLevelBadge(out, lvl, line[val_start..tok_end]);
+                } else if (val_start < tok_end) {
+                    const val = line[val_start..tok_end];
+                    const role = jsonx.classifyKey(key);
+                    const val_color = logfmtValueColor(p, role, val);
+                    if (val.len >= 2 and val[0] == '"' and val[val.len - 1] == '"') {
+                        out.write(val_color);
+                        out.write("\"");
+                        writeRangeHighlighted(out, line, val_start + 1, tok_end - 1, search_matches, val_color);
+                        out.write(p.quote_close);
+                    } else {
+                        writeRangeHighlightedIn(out, line, val_start, tok_end, search_matches, val_color);
+                    }
+                }
+                continue;
+            }
+        }
+
+        const bare_color = if (tok_end <= lp.start) p.muted else p.text;
+        writeRangeHighlightedIn(out, line, tok_start, tok_end, search_matches, bare_color);
+    }
+
+    out.write(p.clear_eol);
+    out.write("\n");
+    if (expand) |x| x.expandPlain(out, line, lp.end, search);
     out.write("\n");
 }
 
@@ -2318,13 +2493,26 @@ inline fn isUnescapedQuote(line: []const u8, i: usize) bool {
 /// its own one-byte call, which for a typical record meant dozens of appends
 /// (and, on the unbuffered path, dozens of syscalls) per line.
 fn printJsonStyled(out: *Out, line: []const u8, info: LineInfo, search_matches: []const MatchRange, expand: ?*JsonExpander) void {
+    printJsonStyledWithSearch(out, line, info, search_matches, expand, .{});
+}
+
+fn printJsonStyledWithSearch(
+    out: *Out,
+    line: []const u8,
+    info: LineInfo,
+    search_matches: []const MatchRange,
+    expand: ?*JsonExpander,
+    search: SearchHighlight,
+) void {
     const p = out.theme.palette;
     var i: usize = 0;
-    // Start of the current run of unstyled bytes, flushed lazily.
+    // Start of the current run of structural punctuation / whitespace, flushed lazily.
     var plain_start: usize = 0;
     // Message-embedded JSON found while walking; expanded after the line so
     // the compact overview stays on one line.
     var nested: ?[]const u8 = null;
+    // Semantic role of the most recently seen key, consumed by its direct value.
+    var last_key_role: jsonx.KeyRole = .normal;
 
     while (i < line.len) {
         const c = line[i];
@@ -2337,12 +2525,13 @@ fn printJsonStyled(out: *Out, line: []const u8, info: LineInfo, search_matches: 
             // the next `\\` or `"` and skips escape pairs on the way.
             const body = i + 1;
             const end = simd.scanJsonStringEnd(line, body) orelse break;
-            if (i > plain_start) out.write(line[plain_start..i]);
+            if (i > plain_start) writeJsonPunct(out, line[plain_start..i]);
             const str = line[body..end];
 
             if (info.level_pos) |lp| {
                 if (body == lp.start and end == lp.end) {
                     writeLevelBadge(out, info.level.?, str);
+                    last_key_role = .normal;
                     i = end + 1;
                     plain_start = i;
                     continue;
@@ -2363,8 +2552,18 @@ fn printJsonStyled(out: *Out, line: []const u8, info: LineInfo, search_matches: 
                 }
             }
 
-            out.write(if (is_key) p.json_key_open else p.json_string_open);
-            writeRangeHighlighted(out, line, body, value_end, search_matches, if (is_key) p.json_key else p.json_string);
+            const open_esc, const restore_esc = if (is_key)
+                .{ p.json_key_open, p.json_key }
+            else switch (last_key_role) {
+                .normal => .{ p.json_string_open, p.json_string },
+                .message => .{ p.json_msg_open, p.text },
+                .timestamp => .{ p.json_muted_open, p.muted },
+                .err => .{ p.json_error_open, p.json_error },
+            };
+            last_key_role = if (is_key) jsonx.classifyKey(str) else .normal;
+
+            out.write(open_esc);
+            writeRangeHighlighted(out, line, body, value_end, search_matches, restore_esc);
             if (value_end != end) {
                 out.write(p.dim);
                 out.write(if (out.theme.glyphs.unicode_ok) "…" else "...");
@@ -2388,7 +2587,8 @@ fn printJsonStyled(out: *Out, line: []const u8, info: LineInfo, search_matches: 
         }
 
         if (isDigit(c) or c == '-') {
-            if (i > plain_start) out.write(line[plain_start..i]);
+            if (i > plain_start) writeJsonPunct(out, line[plain_start..i]);
+            last_key_role = .normal;
             const num_start = i;
             i += 1;
             while (i < line.len and
@@ -2412,7 +2612,8 @@ fn printJsonStyled(out: *Out, line: []const u8, info: LineInfo, search_matches: 
         else
             0;
         if (word_len != 0) {
-            if (i > plain_start) out.write(line[plain_start..i]);
+            if (i > plain_start) writeJsonPunct(out, line[plain_start..i]);
+            last_key_role = .normal;
             out.write(p.json_bool_null);
             writeRangeHighlighted(out, line, i, i + word_len, search_matches, p.json_bool_null);
             out.write(p.reset);
@@ -2421,15 +2622,19 @@ fn printJsonStyled(out: *Out, line: []const u8, info: LineInfo, search_matches: 
             continue;
         }
 
+        if (c == '[' or c == '{' or c == ',' or c == ']' or c == '}') {
+            last_key_role = .normal;
+        }
+
         i += 1;
     }
 
-    if (plain_start < line.len) out.write(line[plain_start..]);
+    if (plain_start < line.len) writeJsonPunct(out, line[plain_start..]);
     if (search_matches.len > 0 or info.level_pos != null) out.write(p.clear_eol);
     out.write("\n");
     if (nested) |value| {
         if (expand) |x| {
-            if (x.expandEscaped(out, value)) {
+            if (x.expandEscaped(out, value, search)) {
                 // Blank line after an expanded block, so the next record doesn't
                 // butt up against the gutter. Unexpanded JSON output keeps its
                 // compact one-line-per-record shape.
@@ -4317,12 +4522,12 @@ test "colour resumes after a highlight closes" {
     // The `reset` that ends a highlight clears the caller's colour too, so
     // the restore has to follow it immediately. Without that, everything
     // after the first match in a token printed in the terminal's default
-    // foreground — a teal string value turned white halfway through.
-    const line = "{\"level\":\"info\",\"msg\":\"connection refused by upstream\"}";
+    // foreground — a coloured string value turned bare halfway through.
+    const line = "{\"level\":\"info\",\"detail\":\"connection refused by upstream\",\"msg\":\"request refused\"}";
     const info = analyzeLine(line, true);
     var match_buf: [max_search_matches]MatchRange = undefined;
     const matches = findSearchMatches(line, "refused", &match_buf);
-    try std.testing.expectEqual(@as(usize, 1), matches.len);
+    try std.testing.expectEqual(@as(usize, 2), matches.len);
 
     var h = TestOut{ .th = theme.Theme.forMode(.truecolor, theme.Glyphs.ascii, .dark) };
     try h.start();
@@ -4334,14 +4539,18 @@ test "colour resumes after a highlight closes" {
     const p = h.th.palette;
     var buf: [256]u8 = undefined;
 
-    // The exact sequence the bug was missing: highlight, reset, colour again.
+    // Regular string resumes `json_string` after highlight closes.
     const want = try std.fmt.bufPrint(&buf, "{s}refused{s}{s}", .{ p.match_on, p.reset, p.json_string });
     try std.testing.expect(std.mem.indexOf(u8, got, want) != null);
 
-    // And the tail really sits inside that colour rather than running bare.
     var buf2: [256]u8 = undefined;
     const tail = try std.fmt.bufPrint(&buf2, "{s} by upstream", .{p.json_string});
     try std.testing.expect(std.mem.indexOf(u8, got, tail) != null);
+
+    // Semantic `msg` field resumes `p.text` after highlight closes.
+    var buf3: [256]u8 = undefined;
+    const msg_want = try std.fmt.bufPrint(&buf3, "{s}refused{s}{s}", .{ p.match_on, p.reset, p.text });
+    try std.testing.expect(std.mem.indexOf(u8, got, msg_want) != null);
 }
 
 test "colour resumes after a highlight in numbers and literals" {
@@ -4815,7 +5024,7 @@ test "search highlighting clears to end of line after reset to prevent terminal 
     const a = std.testing.allocator;
     const th = Theme.forMode(.truecolor, theme_mod.Glyphs.ascii, .dark);
 
-    // JSON line with -s match: `clear_eol` follows `}` before `\n`.
+    // JSON line with -s match: `clear_eol` follows dim `}` + reset before `\n`.
     {
         var sink: std.ArrayList(u8) = .empty;
         defer sink.deinit(a);
@@ -4826,7 +5035,7 @@ test "search highlighting clears to end of line after reset to prevent terminal 
         defer fs.deinit();
         fs.printIfMatch("{\"msg\":\"connection refused\"}");
         out.flush();
-        try std.testing.expect(std.mem.endsWith(u8, sink.items, "}\x1b[K\n"));
+        try std.testing.expect(std.mem.endsWith(u8, sink.items, "}\x1b[0m\x1b[K\n"));
     }
 
     // CRLF JSON line: trailing CR is stripped in coloured mode so `\x1b[K`
@@ -4842,7 +5051,7 @@ test "search highlighting clears to end of line after reset to prevent terminal 
         fs.printIfMatch("{\"msg\":\"connection refused\"}\r");
         out.flush();
         try std.testing.expect(std.mem.indexOfScalar(u8, sink.items, '\r') == null);
-        try std.testing.expect(std.mem.endsWith(u8, sink.items, "}\x1b[K\n"));
+        try std.testing.expect(std.mem.endsWith(u8, sink.items, "}\x1b[0m\x1b[K\n"));
     }
 
     // Plain-text lines (with and without level) also emit `\x1b[K` before `\n`.
@@ -4872,4 +5081,110 @@ test "search highlighting clears to end of line after reset to prevent terminal 
         out.flush();
         try std.testing.expect(std.mem.indexOf(u8, sink.items, "\x1b[") == null);
     }
+}
+
+test "JSON visual hierarchy dims punctuation and highlights semantic fields" {
+    const a = std.testing.allocator;
+    const th = Theme.forMode(.truecolor, theme_mod.Glyphs.unicode, .dark);
+    const p = th.palette;
+
+    var sink: std.ArrayList(u8) = .empty;
+    defer sink.deinit(a);
+    var out = try Out.init(a, std.Io.File.stdout(), &th);
+    defer out.deinit();
+    out.sink = &sink;
+
+    var fs = FilterState.init(.{ .files = &.{} }, &out, null);
+    defer fs.deinit();
+    fs.printIfMatch("{\"time\":\"2026-08-26T10:01:03Z\",\"level\":\"error\",\"service\":\"cache\",\"msg\":\"charge failed\",\"err\":\"timeout\"}");
+    out.flush();
+
+    var buf: [256]u8 = undefined;
+    // Opening `{` is dimmed with `json_punct`.
+    const open_brace = try std.fmt.bufPrint(&buf, "{s}{{{s}", .{ p.json_punct, p.reset });
+    try std.testing.expect(std.mem.startsWith(u8, sink.items, open_brace));
+    // `time` value uses `muted`.
+    const time_val = try std.fmt.bufPrint(&buf, "{s}2026-08-26T10:01:03Z", .{p.json_muted_open});
+    try std.testing.expect(std.mem.indexOf(u8, sink.items, time_val) != null);
+    // `msg` value uses default foreground (`json_msg_open`).
+    const msg_val = try std.fmt.bufPrint(&buf, "{s}charge failed", .{p.json_msg_open});
+    try std.testing.expect(std.mem.indexOf(u8, sink.items, msg_val) != null);
+    // `err` value uses `json_error`.
+    const err_val = try std.fmt.bufPrint(&buf, "{s}timeout", .{p.json_error_open});
+    try std.testing.expect(std.mem.indexOf(u8, sink.items, err_val) != null);
+    // Regular string (`service`) still uses `json_string`.
+    const svc_val = try std.fmt.bufPrint(&buf, "{s}cache", .{p.json_string_open});
+    try std.testing.expect(std.mem.indexOf(u8, sink.items, svc_val) != null);
+}
+
+test "search matches are highlighted inside expanded JSON blocks" {
+    const a = std.testing.allocator;
+    const th = Theme.forMode(.truecolor, theme_mod.Glyphs.unicode, .dark);
+    const p = th.palette;
+
+    var sink: std.ArrayList(u8) = .empty;
+    defer sink.deinit(a);
+    var out = try Out.init(a, std.Io.File.stdout(), &th);
+    defer out.deinit();
+    out.sink = &sink;
+
+    var exp = try JsonExpander.init(a, .{});
+    defer exp.deinit();
+    var fs = FilterState.init(.{ .files = &.{}, .search = "charge" }, &out, &exp);
+    defer fs.deinit();
+
+    fs.printIfMatch("{\"level\":\"info\",\"body\":\"{\\\"code\\\":503,\\\"endpoint\\\":\\\"/v2/charge\\\"}\"}");
+    out.flush();
+
+    // Expanded block starts after the first `\n`; verify `match_on` appears inside it too.
+    const nl = std.mem.indexOfScalar(u8, sink.items, '\n').?;
+    const block = sink.items[nl + 1 ..];
+    var buf: [256]u8 = undefined;
+    const highlighted = try std.fmt.bufPrint(&buf, "{s}charge{s}", .{ p.match_on, p.reset });
+    try std.testing.expect(std.mem.indexOf(u8, block, highlighted) != null);
+}
+
+test "logfmt syntax highlighting styles keys, values, semantic fields and search matches" {
+    const a = std.testing.allocator;
+    const th = Theme.forMode(.truecolor, theme_mod.Glyphs.unicode, .dark);
+    const p = th.palette;
+
+    var sink: std.ArrayList(u8) = .empty;
+    defer sink.deinit(a);
+    var out = try Out.init(a, std.Io.File.stdout(), &th);
+    defer out.deinit();
+    out.sink = &sink;
+
+    var fs = FilterState.init(.{ .files = &.{}, .search = "processed" }, &out, null);
+    defer fs.deinit();
+    fs.printIfMatch("time=2026-08-26T10:03:09Z level=error service=cache msg=\"payload processed\" bytes=2931 ok=false err=timeout");
+    out.flush();
+
+    var buf: [256]u8 = undefined;
+    const time_key = try std.fmt.bufPrint(&buf, "{s}time{s}{s}={s}{s}2026-08-26T10:03:09Z{s}", .{ p.json_key, p.reset, p.json_punct, p.reset, p.muted, p.reset });
+    try std.testing.expect(std.mem.indexOf(u8, sink.items, time_key) != null);
+    const bytes_val = try std.fmt.bufPrint(&buf, "{s}2931{s}", .{ p.json_number, p.reset });
+    try std.testing.expect(std.mem.indexOf(u8, sink.items, bytes_val) != null);
+    const ok_val = try std.fmt.bufPrint(&buf, "{s}false{s}", .{ p.json_bool_null, p.reset });
+    try std.testing.expect(std.mem.indexOf(u8, sink.items, ok_val) != null);
+    const err_val = try std.fmt.bufPrint(&buf, "{s}timeout{s}", .{ p.json_error, p.reset });
+    try std.testing.expect(std.mem.indexOf(u8, sink.items, err_val) != null);
+    const match_val = try std.fmt.bufPrint(&buf, "{s}processed{s}", .{ p.match_on, p.reset });
+    try std.testing.expect(std.mem.indexOf(u8, sink.items, match_val) != null);
+
+    // Colourless mode emits clean text with no ANSI escapes.
+    var plain_sink: std.ArrayList(u8) = .empty;
+    defer plain_sink.deinit(a);
+    var plain_out = try Out.init(a, std.Io.File.stdout(), &Theme.plain);
+    defer plain_out.deinit();
+    plain_out.sink = &plain_sink;
+    var pfs = FilterState.init(.{ .files = &.{} }, &plain_out, null);
+    defer pfs.deinit();
+    pfs.printIfMatch("time=2026-08-26T10:03:09Z level=debug service=cache msg=\"payload processed\" bytes=2931");
+    plain_out.flush();
+    try std.testing.expect(std.mem.indexOf(u8, plain_sink.items, "\x1b[") == null);
+    try std.testing.expectEqualStrings(
+        "time=2026-08-26T10:03:09Z level= DEBUG  service=cache msg=\"payload processed\" bytes=2931\n\n",
+        plain_sink.items,
+    );
 }

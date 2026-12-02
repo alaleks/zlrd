@@ -80,22 +80,28 @@ pub const Palette = struct {
 
     json_key: []const u8,
     json_string: []const u8,
-    /// `json_key` / `json_string` with the opening quote already attached,
-    /// and the closing quote with the reset attached. A JSON line is mostly
-    /// quoted tokens, and these three are always written adjacently — one
-    /// append each beats two.
+    /// Semantic accent for `error` / `err` field values.
+    json_error: []const u8,
+    /// `json_key` / `json_string` / semantic string roles with the opening
+    /// quote already attached, and the closing quote with the reset attached.
+    /// A JSON line is mostly quoted tokens, and these are always written
+    /// adjacently — one append each beats two.
     json_key_open: []const u8,
     json_string_open: []const u8,
+    json_msg_open: []const u8,
+    json_muted_open: []const u8,
+    json_error_open: []const u8,
     quote_close: []const u8,
     json_number: []const u8,
     json_bool_null: []const u8,
     /// Braces, brackets, commas, colons.
     json_punct: []const u8,
 
-    /// Search hit. A background/foreground pair rather than a bright
+    /// Search hit. A bold background/foreground pair rather than a bright
     /// foreground, so it stands out regardless of the terminal's theme.
     ///
-    /// A pale fill with dark text distinguishes matches from level badges.
+    /// A warm amber fill with dark text reads naturally as a highlighter and
+    /// stays distinct from every level badge.
     match_on: []const u8,
 
     /// Level badges, indexed by `@intFromEnum(flags.Level)`. Each entry is
@@ -169,7 +175,7 @@ fn badge(comptime bg_hex: u24, comptime fg_hex: u24) []const u8 {
     const fg_g = (fg_hex >> 8) & 0xff;
     const fb = fg_hex & 0xff;
     return std.fmt.comptimePrint(
-        esc ++ "48;2;{d};{d};{d}m" ++ esc ++ "38;2;{d};{d};{d}m",
+        esc ++ "1m" ++ esc ++ "48;2;{d};{d};{d}m" ++ esc ++ "38;2;{d};{d};{d}m",
         .{ br, bg_g, bb, fr, fg_g, fb },
     );
 }
@@ -183,45 +189,51 @@ const Chroma = struct {
     string: u24,
     number: u24,
     bool_null: u24,
+    err: u24,
 };
 
-/// Muted colours for dense JSON, with at least 4.5:1 contrast on Nord (#2e3440).
+/// Balanced cool/warm colours for dense JSON, with at least 4.5:1 contrast on
+/// Nord (#2e3440). Keys sit slightly calmer than strings and numbers so data
+/// stands ahead of metadata.
 const dark_chroma: Chroma = .{
     .muted = 0x9d9d9d,
-    .key = 0x8c9cbe,
-    .string = 0x77a59e,
-    .number = 0xac93b7,
-    .bool_null = 0x83a47e,
+    .key = 0x7da6d8,
+    .string = 0x7ec699,
+    .number = 0xe0af68,
+    .bool_null = 0xb896e0,
+    .err = 0xf28b82,
 };
 
-/// Tuned for a white or near-white background: every colour clears 7:1
-/// against #ffffff and 6.6:1 against Solarized Light (#fdf6e3).
+/// Tuned for a white or near-white background: every colour clears 5.6:1
+/// against Solarized Light (#fdf6e3) and 6.2:1 against #ffffff.
 const light_chroma: Chroma = .{
     .muted = 0x565656,
     .key = 0x0047d7,
     .string = 0x00635a,
-    .number = 0x8505ce,
-    .bool_null = 0x006503,
+    .number = 0x9a4d00,
+    .bool_null = 0x7b1fa2,
+    .err = 0xb91c1c,
 };
 
 /// xterm-256 approximations that keep at least 4.5:1 contrast on their
-/// target backgrounds and distinguish keys from strings.
+/// target backgrounds and distinguish every token role (including keys vs muted).
 const Indices = struct {
     muted: u8,
     key: u8,
     string: u8,
     number: u8,
     bool_null: u8,
+    err: u8,
 };
 
-const dark_indices: Indices = .{ .muted = 247, .key = 247, .string = 109, .number = 174, .bool_null = 108 };
-const light_indices: Indices = .{ .muted = 240, .key = 19, .string = 23, .number = 57, .bool_null = 22 };
+const dark_indices: Indices = .{ .muted = 247, .key = 110, .string = 114, .number = 179, .bool_null = 140, .err = 210 };
+const light_indices: Indices = .{ .muted = 240, .key = 25, .string = 23, .number = 130, .bool_null = 91, .err = 124 };
 
 /// Off-white badge text avoids harsh pure-white bloom on dark backgrounds
 /// while keeping 6.4:1–8.0:1 contrast against every badge fill.
 const badge_fg: u24 = 0xeceff4;
-const match_badge_bg: u24 = 0xc2b6e3;
-const match_badge_fg: u24 = 0x29233a;
+const match_badge_bg: u24 = 0xe3c368;
+const match_badge_fg: u24 = 0x1f1a0a;
 const level_badge_bgs = [7]u24{
     0x4c5259, // Trace
     0x1e528e, // Debug
@@ -246,13 +258,13 @@ const level_badges = [7][]const u8{
 };
 
 const ansi256_level_badges = [7][]const u8{
-    esc ++ "48;5;59m" ++ esc ++ "38;5;255m",
-    esc ++ "48;5;24m" ++ esc ++ "38;5;255m",
-    esc ++ "48;5;22m" ++ esc ++ "38;5;255m",
-    esc ++ "48;5;94m" ++ esc ++ "38;5;255m",
-    esc ++ "48;5;88m" ++ esc ++ "38;5;255m",
-    esc ++ "48;5;89m" ++ esc ++ "38;5;255m",
-    esc ++ "48;5;89m" ++ esc ++ "38;5;255m",
+    esc ++ "1m" ++ esc ++ "48;5;59m" ++ esc ++ "38;5;255m",
+    esc ++ "1m" ++ esc ++ "48;5;24m" ++ esc ++ "38;5;255m",
+    esc ++ "1m" ++ esc ++ "48;5;22m" ++ esc ++ "38;5;255m",
+    esc ++ "1m" ++ esc ++ "48;5;94m" ++ esc ++ "38;5;255m",
+    esc ++ "1m" ++ esc ++ "48;5;88m" ++ esc ++ "38;5;255m",
+    esc ++ "1m" ++ esc ++ "48;5;89m" ++ esc ++ "38;5;255m",
+    esc ++ "1m" ++ esc ++ "48;5;89m" ++ esc ++ "38;5;255m",
 };
 
 fn idx(comptime i: u8) []const u8 {
@@ -271,8 +283,12 @@ fn truecolorPalette(comptime c: Chroma) Palette {
         .text = esc ++ "39m",
         .json_key = fg(c.key),
         .json_string = fg(c.string),
+        .json_error = fg(c.err),
         .json_key_open = fg(c.key) ++ "\"",
         .json_string_open = fg(c.string) ++ "\"",
+        .json_msg_open = esc ++ "39m" ++ "\"",
+        .json_muted_open = fg(c.muted) ++ "\"",
+        .json_error_open = fg(c.err) ++ "\"",
         .quote_close = "\"" ++ esc ++ "0m",
         .json_number = fg(c.number),
         .json_bool_null = fg(c.bool_null),
@@ -291,13 +307,17 @@ fn ansi256Palette(comptime c: Indices) Palette {
         .text = esc ++ "39m",
         .json_key = idx(c.key),
         .json_string = idx(c.string),
+        .json_error = idx(c.err),
         .json_key_open = idx(c.key) ++ "\"",
         .json_string_open = idx(c.string) ++ "\"",
+        .json_msg_open = esc ++ "39m" ++ "\"",
+        .json_muted_open = idx(c.muted) ++ "\"",
+        .json_error_open = idx(c.err) ++ "\"",
         .quote_close = "\"" ++ esc ++ "0m",
         .json_number = idx(c.number),
         .json_bool_null = idx(c.bool_null),
         .json_punct = esc ++ "2m",
-        .match_on = esc ++ "48;5;146m" ++ esc ++ "38;5;17m",
+        .match_on = esc ++ "1m" ++ esc ++ "48;5;221m" ++ esc ++ "38;5;16m",
         .level = ansi256_level_badges,
     };
 }
@@ -318,22 +338,26 @@ const ansi16_palette: Palette = .{
     .muted = esc ++ "90m",
     .text = esc ++ "39m",
     .json_key = esc ++ "34m",
-    .json_string = esc ++ "36m",
+    .json_string = esc ++ "32m",
+    .json_error = esc ++ "31m",
     .json_key_open = esc ++ "34m" ++ "\"",
-    .json_string_open = esc ++ "36m" ++ "\"",
+    .json_string_open = esc ++ "32m" ++ "\"",
+    .json_msg_open = esc ++ "39m" ++ "\"",
+    .json_muted_open = esc ++ "90m" ++ "\"",
+    .json_error_open = esc ++ "31m" ++ "\"",
     .quote_close = "\"" ++ esc ++ "0m",
-    .json_number = esc ++ "35m",
-    .json_bool_null = esc ++ "32m",
+    .json_number = esc ++ "33m",
+    .json_bool_null = esc ++ "35m",
     .json_punct = esc ++ "2m",
-    .match_on = esc ++ "47m" ++ esc ++ "30m",
+    .match_on = esc ++ "1m" ++ esc ++ "103m" ++ esc ++ "30m",
     .level = .{
-        esc ++ "100m" ++ esc ++ "97m",
-        esc ++ "44m" ++ esc ++ "97m",
-        esc ++ "42m" ++ esc ++ "30m",
-        esc ++ "43m" ++ esc ++ "30m",
-        esc ++ "41m" ++ esc ++ "97m",
-        esc ++ "45m" ++ esc ++ "97m",
-        esc ++ "45m" ++ esc ++ "97m",
+        esc ++ "1m" ++ esc ++ "100m" ++ esc ++ "97m",
+        esc ++ "1m" ++ esc ++ "44m" ++ esc ++ "97m",
+        esc ++ "1m" ++ esc ++ "42m" ++ esc ++ "30m",
+        esc ++ "1m" ++ esc ++ "43m" ++ esc ++ "30m",
+        esc ++ "1m" ++ esc ++ "41m" ++ esc ++ "97m",
+        esc ++ "1m" ++ esc ++ "45m" ++ esc ++ "97m",
+        esc ++ "1m" ++ esc ++ "45m" ++ esc ++ "97m",
     },
 };
 
@@ -345,8 +369,12 @@ const no_palette: Palette = .{
     .text = "",
     .json_key = "",
     .json_string = "",
+    .json_error = "",
     .json_key_open = "\"",
     .json_string_open = "\"",
+    .json_msg_open = "\"",
+    .json_muted_open = "\"",
+    .json_error_open = "\"",
     .quote_close = "\"",
     .json_number = "",
     .json_bool_null = "",
@@ -613,11 +641,16 @@ test "every palette defines every slot" {
         try testing.expect(p.muted.len > 0);
         try testing.expect(p.json_key.len > 0);
         try testing.expect(p.json_string.len > 0);
+        try testing.expect(p.json_error.len > 0);
         try testing.expect(p.json_number.len > 0);
         try testing.expect(p.json_bool_null.len > 0);
         try testing.expect(p.match_on.len > 0);
         for (p.level) |l| try testing.expect(l.len > 0);
     }
+    // 256-colour dark palette must keep every token role on a distinct index.
+    try testing.expect(dark_indices.muted != dark_indices.key);
+    try testing.expect(dark_indices.string != dark_indices.bool_null);
+    try testing.expect(dark_indices.key != dark_indices.string);
 }
 
 test "the plain palette emits nothing at all" {
@@ -625,6 +658,7 @@ test "the plain palette emits nothing at all" {
     try testing.expectEqual(@as(usize, 0), p.reset.len);
     try testing.expectEqual(@as(usize, 0), p.clear_eol.len);
     try testing.expectEqual(@as(usize, 0), p.muted.len);
+    try testing.expectEqual(@as(usize, 0), p.json_error.len);
     try testing.expectEqual(@as(usize, 0), p.match_on.len);
     for (p.level) |l| try testing.expectEqual(@as(usize, 0), l.len);
 }
@@ -749,6 +783,7 @@ test "each palette clears 4.5:1 on the backgrounds it is for" {
             .{ .name = "json_string", .hex = c.string },
             .{ .name = "json_number", .hex = c.number },
             .{ .name = "json_bool_null", .hex = c.bool_null },
+            .{ .name = "json_error", .hex = c.err },
         };
         for (colors) |col| {
             for (set[2]) |bg| {
