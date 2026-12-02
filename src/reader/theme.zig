@@ -97,8 +97,9 @@ pub const Palette = struct {
     /// Braces, brackets, commas, colons.
     json_punct: []const u8,
 
-    /// Search hit. A bold background/foreground pair rather than a bright
-    /// foreground, so it stands out regardless of the terminal's theme.
+    /// Search hit. A background/foreground highlighter pair at regular font
+    /// weight so matched substrings stand out cleanly without jarring bold
+    /// glyph jumps mid-word.
     ///
     /// A warm amber fill with dark text reads naturally as a highlighter and
     /// stays distinct from every level badge.
@@ -167,7 +168,7 @@ fn fg(comptime hex: u24) []const u8 {
     return std.fmt.comptimePrint(esc ++ "38;2;{d};{d};{d}m", .{ r, g, b });
 }
 
-fn badge(comptime bg_hex: u24, comptime fg_hex: u24) []const u8 {
+fn highlight(comptime bg_hex: u24, comptime fg_hex: u24) []const u8 {
     const br = (bg_hex >> 16) & 0xff;
     const bg_g = (bg_hex >> 8) & 0xff;
     const bb = bg_hex & 0xff;
@@ -175,9 +176,13 @@ fn badge(comptime bg_hex: u24, comptime fg_hex: u24) []const u8 {
     const fg_g = (fg_hex >> 8) & 0xff;
     const fb = fg_hex & 0xff;
     return std.fmt.comptimePrint(
-        esc ++ "1m" ++ esc ++ "48;2;{d};{d};{d}m" ++ esc ++ "38;2;{d};{d};{d}m",
+        esc ++ "48;2;{d};{d};{d}m" ++ esc ++ "38;2;{d};{d};{d}m",
         .{ br, bg_g, bb, fr, fg_g, fb },
     );
+}
+
+fn badge(comptime bg_hex: u24, comptime fg_hex: u24) []const u8 {
+    return esc ++ "1m" ++ highlight(bg_hex, fg_hex);
 }
 
 /// The non-badge foreground colours of one palette, named so the contrast
@@ -321,7 +326,7 @@ fn truecolorPalette(comptime c: Chroma, comptime badges: [7][]const u8) Palette 
         .json_number = fg(c.number),
         .json_bool_null = fg(c.bool_null),
         .json_punct = esc ++ "2m",
-        .match_on = badge(match_badge_bg, match_badge_fg),
+        .match_on = highlight(match_badge_bg, match_badge_fg),
         .level = badges,
     };
 }
@@ -345,7 +350,7 @@ fn ansi256Palette(comptime c: Indices, comptime badges: [7][]const u8) Palette {
         .json_number = idx(c.number),
         .json_bool_null = idx(c.bool_null),
         .json_punct = esc ++ "2m",
-        .match_on = esc ++ "1m" ++ esc ++ "48;5;221m" ++ esc ++ "38;5;16m",
+        .match_on = esc ++ "48;5;221m" ++ esc ++ "38;5;16m",
         .level = badges,
     };
 }
@@ -377,7 +382,7 @@ const ansi16_palette: Palette = .{
     .json_number = esc ++ "33m",
     .json_bool_null = esc ++ "35m",
     .json_punct = esc ++ "2m",
-    .match_on = esc ++ "1m" ++ esc ++ "103m" ++ esc ++ "30m",
+    .match_on = esc ++ "103m" ++ esc ++ "30m",
     .level = .{
         esc ++ "1m" ++ esc ++ "100m" ++ esc ++ "97m",
         esc ++ "1m" ++ esc ++ "44m" ++ esc ++ "97m",
@@ -843,6 +848,10 @@ test "level badges and search hits keep foreground legible on their own backgrou
     try std.testing.expect(@abs(info_hue - string_hue) >= 35.0);
     try std.testing.expect(@abs(debug_hue - info_hue) >= 35.0);
     try std.testing.expect(contrastRatio(match_badge_fg, match_badge_bg) >= 4.5);
+    for ([_]Mode{ .truecolor, .ansi256, .ansi16 }) |m| {
+        const hit = Theme.forMode(m, Glyphs.ascii, .dark).palette.match_on;
+        try std.testing.expect(std.mem.indexOf(u8, hit, "\x1b[1m") == null);
+    }
 }
 
 /// Hue angle in degrees, 0–360.
