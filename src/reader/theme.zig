@@ -63,6 +63,12 @@ pub const Glyphs = struct {
 /// every colour write a no-op without the call sites needing a branch.
 pub const Palette = struct {
     reset: []const u8,
+    /// Erase to end of line (`CSI K`), emitted after resetting a line that
+    /// carried a background-coloured span (search hit or level badge).
+    /// Without it, when a highlighted match wraps onto a newly scrolled row,
+    /// terminals with BCE (Background Color Erase) pre-fill the entire row
+    /// with the match background, leaving the empty tail after `}` painted.
+    clear_eol: []const u8,
     /// Faint text for structural noise (prefixes, punctuation, counters).
     dim: []const u8,
     /// Secondary text — timestamps, the part of a line before the level.
@@ -259,6 +265,7 @@ fn idx(comptime i: u8) []const u8 {
 fn truecolorPalette(comptime c: Chroma) Palette {
     return .{
         .reset = esc ++ "0m",
+        .clear_eol = esc ++ "K",
         .dim = esc ++ "2m",
         .muted = fg(c.muted),
         .text = esc ++ "39m",
@@ -278,6 +285,7 @@ fn truecolorPalette(comptime c: Chroma) Palette {
 fn ansi256Palette(comptime c: Indices) Palette {
     return .{
         .reset = esc ++ "0m",
+        .clear_eol = esc ++ "K",
         .dim = esc ++ "2m",
         .muted = idx(c.muted),
         .text = esc ++ "39m",
@@ -305,6 +313,7 @@ const ansi256_light_palette: Palette = ansi256Palette(light_indices);
 /// that badges keep an explicit background.
 const ansi16_palette: Palette = .{
     .reset = esc ++ "0m",
+    .clear_eol = esc ++ "K",
     .dim = esc ++ "2m",
     .muted = esc ++ "90m",
     .text = esc ++ "39m",
@@ -330,6 +339,7 @@ const ansi16_palette: Palette = .{
 
 const no_palette: Palette = .{
     .reset = "",
+    .clear_eol = "",
     .dim = "",
     .muted = "",
     .text = "",
@@ -599,6 +609,7 @@ test "every palette defines every slot" {
     for ([_]Mode{ .truecolor, .ansi256, .ansi16 }) |m| {
         const p = Theme.forMode(m, Glyphs.ascii, .dark).palette;
         try testing.expect(p.reset.len > 0);
+        try testing.expect(p.clear_eol.len > 0);
         try testing.expect(p.muted.len > 0);
         try testing.expect(p.json_key.len > 0);
         try testing.expect(p.json_string.len > 0);
@@ -612,6 +623,7 @@ test "every palette defines every slot" {
 test "the plain palette emits nothing at all" {
     const p = Theme.plain.palette;
     try testing.expectEqual(@as(usize, 0), p.reset.len);
+    try testing.expectEqual(@as(usize, 0), p.clear_eol.len);
     try testing.expectEqual(@as(usize, 0), p.muted.len);
     try testing.expectEqual(@as(usize, 0), p.match_on.len);
     for (p.level) |l| try testing.expectEqual(@as(usize, 0), l.len);

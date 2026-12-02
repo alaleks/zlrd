@@ -783,8 +783,10 @@ pub const LevelCounter = struct {
             out.write(out.theme.palette.reset);
         }
         out.write(out.theme.palette.dim);
-        out.print("  total {d}\n", .{self.total});
+        out.print("  total {d}", .{self.total});
         out.write(out.theme.palette.reset);
+        out.write(out.theme.palette.clear_eol);
+        out.write("\n");
     }
 };
 
@@ -2114,7 +2116,11 @@ fn charAtIgnoreCase(line: []const u8, pos: usize, needle: []const u8) bool {
 /// Plain-text lines end in `\n\n` (blank line between entries) so consecutive
 /// syslog-style records don't visually merge; JSON output keeps the compact
 /// single-`\n` termination expected by pipeline consumers.
-fn printStyledLine(out: *Out, line: []const u8, info: LineInfo, search_matches: []const MatchRange, expand: ?*JsonExpander) void {
+fn printStyledLine(out: *Out, raw_line: []const u8, info: LineInfo, search_matches: []const MatchRange, expand: ?*JsonExpander) void {
+    // Strip trailing CR in coloured mode so `clear_eol` (`\x1b[K`) runs at the
+    // end of the text rather than after a CR back to column 0, which would
+    // wipe the entire row on CRLF logs.
+    const line = if (out.theme.colored) std.mem.trimEnd(u8, raw_line, "\r") else raw_line;
     if (line.len == 0) return;
 
     // Colourless output with nothing to highlight and no block to expand is
@@ -2141,6 +2147,7 @@ fn printStyledLine(out: *Out, line: []const u8, info: LineInfo, search_matches: 
         printPlainTextWithLevel(out, line, info, search_matches, expand);
     } else {
         writeRangeHighlightedIn(out, line, 0, line.len, search_matches, out.theme.palette.text);
+        if (search_matches.len > 0) out.write(out.theme.palette.clear_eol);
         out.write("\n");
         if (expand) |x| x.expandPlain(out, line, 0);
         out.write("\n");
@@ -2257,14 +2264,17 @@ fn printPlainTextWithLevel(out: *Out, line: []const u8, info: LineInfo, search_m
     const p = out.theme.palette;
 
     if (info.rewrite) |rw| {
-        if (rw.insert_at > 0) writeRangeHighlightedIn(out, line, 0, rw.insert_at, search_matches, p.muted);
+        const truncate_at = @min(rw.truncate_at, line.len);
+        const insert_at = @min(rw.insert_at, truncate_at);
+        if (insert_at > 0) writeRangeHighlightedIn(out, line, 0, insert_at, search_matches, p.muted);
         writeLevelBadge(out, lvl, @tagName(lvl));
-        if (rw.insert_at < rw.truncate_at) {
+        if (insert_at < truncate_at) {
             out.write(" ");
-            writeRangeHighlightedIn(out, line, rw.insert_at, rw.truncate_at, search_matches, p.text);
+            writeRangeHighlightedIn(out, line, insert_at, truncate_at, search_matches, p.text);
         }
+        out.write(p.clear_eol);
         out.write("\n");
-        if (expand) |x| x.expandPlain(out, line[0..rw.truncate_at], rw.insert_at);
+        if (expand) |x| x.expandPlain(out, line[0..truncate_at], insert_at);
         out.write("\n");
         return;
     }
@@ -2273,6 +2283,7 @@ fn printPlainTextWithLevel(out: *Out, line: []const u8, info: LineInfo, search_m
         if (r.start > 0) writeRangeHighlightedIn(out, line, 0, r.start, search_matches, p.muted);
         writeLevelBadge(out, lvl, line[r.start..r.end]);
         if (r.end < line.len) writeRangeHighlightedIn(out, line, r.end, line.len, search_matches, p.text);
+        out.write(p.clear_eol);
         out.write("\n");
         if (expand) |x| x.expandPlain(out, line, r.end);
         out.write("\n");
@@ -2280,6 +2291,7 @@ fn printPlainTextWithLevel(out: *Out, line: []const u8, info: LineInfo, search_m
     }
 
     writeRangeHighlightedIn(out, line, 0, line.len, search_matches, p.text);
+    if (search_matches.len > 0) out.write(p.clear_eol);
     out.write("\n");
     if (expand) |x| x.expandPlain(out, line, 0);
     out.write("\n");
@@ -2413,6 +2425,7 @@ fn printJsonStyled(out: *Out, line: []const u8, info: LineInfo, search_matches: 
     }
 
     if (plain_start < line.len) out.write(line[plain_start..]);
+    if (search_matches.len > 0 or info.level_pos != null) out.write(p.clear_eol);
     out.write("\n");
     if (nested) |value| {
         if (expand) |x| {
@@ -4795,5 +4808,68 @@ test "printJsonStyled avoids spurious blank lines and does not let fake braces s
         out.flush();
         try std.testing.expect(std.mem.indexOf(u8, sink.items, "│") != null);
         try std.testing.expect(std.mem.indexOf(u8, sink.items, "\"detail\"") != null);
+    }
+}
+
+test "search highlighting clears to end of line after reset to prevent terminal BCE bleed" {
+    const a = std.testing.allocator;
+    const th = Theme.forMode(.truecolor, theme_mod.Glyphs.ascii, .dark);
+
+    // JSON line with -s match: `clear_eol` follows `}` before `\n`.
+    {
+        var sink: std.ArrayList(u8) = .empty;
+        defer sink.deinit(a);
+        var out = try Out.init(a, std.Io.File.stdout(), &th);
+        defer out.deinit();
+        out.sink = &sink;
+        var fs = FilterState.init(.{ .files = &.{}, .search = "refused" }, &out, null);
+        defer fs.deinit();
+        fs.printIfMatch("{\"msg\":\"connection refused\"}");
+        out.flush();
+        try std.testing.expect(std.mem.endsWith(u8, sink.items, "}\x1b[K\n"));
+    }
+
+    // CRLF JSON line: trailing CR is stripped in coloured mode so `\x1b[K`
+    // does not execute at column 0 and erase the printed line.
+    {
+        var sink: std.ArrayList(u8) = .empty;
+        defer sink.deinit(a);
+        var out = try Out.init(a, std.Io.File.stdout(), &th);
+        defer out.deinit();
+        out.sink = &sink;
+        var fs = FilterState.init(.{ .files = &.{}, .search = "refused" }, &out, null);
+        defer fs.deinit();
+        fs.printIfMatch("{\"msg\":\"connection refused\"}\r");
+        out.flush();
+        try std.testing.expect(std.mem.indexOfScalar(u8, sink.items, '\r') == null);
+        try std.testing.expect(std.mem.endsWith(u8, sink.items, "}\x1b[K\n"));
+    }
+
+    // Plain-text lines (with and without level) also emit `\x1b[K` before `\n`.
+    {
+        var sink: std.ArrayList(u8) = .empty;
+        defer sink.deinit(a);
+        var out = try Out.init(a, std.Io.File.stdout(), &th);
+        defer out.deinit();
+        out.sink = &sink;
+        var fs = FilterState.init(.{ .files = &.{}, .search = "needle" }, &out, null);
+        defer fs.deinit();
+        fs.printIfMatch("bare line with needle");
+        out.flush();
+        try std.testing.expect(std.mem.endsWith(u8, sink.items, "\x1b[K\n\n"));
+    }
+
+    // Colourless mode never emits `\x1b[K`.
+    {
+        var sink: std.ArrayList(u8) = .empty;
+        defer sink.deinit(a);
+        var out = try Out.init(a, std.Io.File.stdout(), &Theme.plain);
+        defer out.deinit();
+        out.sink = &sink;
+        var fs = FilterState.init(.{ .files = &.{}, .search = "refused" }, &out, null);
+        defer fs.deinit();
+        fs.printIfMatch("{\"msg\":\"connection refused\"}");
+        out.flush();
+        try std.testing.expect(std.mem.indexOf(u8, sink.items, "\x1b[") == null);
     }
 }
