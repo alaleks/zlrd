@@ -2,12 +2,12 @@
   <img src=".github/logo.svg" alt="zlrd" width="160"/>
 </p>
 
-<h1 align="center">zlrd</h1>
+# zlrd — fast terminal log viewer and crash monitor
 
 <p align="center">
-  <strong>Read multi-GB logs at 1 GB/s. Catch crashes on a 2.7 MB memory budget.</strong><br/>
-  A fast terminal log reader and lightweight service crash watcher in one static Zig binary.<br/>
-  Zero dependencies · No database · No observability stack to maintain.
+  <strong>Read large logs quickly and catch service crashes with one small binary.</strong><br/>
+  A fast terminal log viewer, JSON/logfmt filter, and lightweight crash monitor written in Zig.<br/>
+  No database, third-party runtime, or observability stack required.
 </p>
 
 <p align="center">
@@ -17,6 +17,34 @@
   <a href="https://ziglang.org"><img src="https://img.shields.io/badge/zig-0.17.0-orange?logo=zig" alt="Zig 0.17.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="License"></a>
 </p>
+
+`zlrd` is a command-line log analyzer for developers and operators. It reads JSON,
+bracketed, logfmt, and compressed `.gz` logs, follows files like `tail -F`,
+highlights errors, expands embedded JSON or protobuf payloads, and can run as a
+small service crash watcher with Telegram, Slack, Discord, webhook, JSONL, or
+Prometheus integrations.
+
+## Contents
+
+- [Quick start](#quick-start)
+- [Why zlrd](#why-zlrd-one-tool-instead-of-five)
+- [Reading and filtering logs](#reading-and-filtering-logs)
+- [Watching services](#watching-services---agent--zlrd-status)
+- [Performance and resource usage](#performance--minimal-resource-footprint)
+- [CLI reference](#cli-reference)
+- [When to use something else](#when-to-use-something-else)
+- [Contributing and license](#contributing--license)
+
+## Choose a mode
+
+| Need | Command | What you get |
+| --- | --- | --- |
+| Inspect or follow logs in a terminal | `zlrd app.log` | Filtering, colors, JSON expansion, timestamps, and live tailing |
+| Use `zlrd` in a small image or script | `zlrd-lite app.log` | Reader features without the watcher and monitoring modules |
+| Watch services and send crash alerts | `zlrd --agent ...` | Crash detection, stack traces, durable state, and alert sinks |
+
+The full binary and `zlrd-lite` share the same reader behavior. Install either
+one from Homebrew, apt, a release archive, or build both from source.
 
 <p align="center">
   <img src=".github/demo.gif" alt="zlrd filtering and highlighting mixed JSON, bracketed, and logfmt logs" width="900"/><br/>
@@ -98,7 +126,7 @@ sudo install zig-out/bin/zlrd zig-out/bin/zlrd-lite /usr/local/bin/
 
 ---
 
-## Practical value: one tool instead of five
+## Why zlrd: one tool instead of five
 
 | When you need to… | You used to run | With `zlrd` |
 | --- | --- | --- |
@@ -163,7 +191,7 @@ A typical log stack (Promtail/Vector + Loki/Prometheus + Alertmanager) takes **3
 
 ---
 
-## Reading logs
+## Reading and filtering logs
 
 Run `zlrd` with no file arguments to read every `*.log` and `*.log.gz` in the current directory. Formats (`JSON`, `[LEVEL]`, `logfmt`) are auto-detected per line and styled with a clear visual hierarchy:
 
