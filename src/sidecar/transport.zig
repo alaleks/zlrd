@@ -318,13 +318,21 @@ fn backoffMs(attempt: u8) u64 {
 
 const testing = std.testing;
 
+fn holdSidecarConnection(listener: *std.Io.net.Server, io: std.Io) void {
+    const stream = listener.accept(io) catch return;
+    defer stream.close(io);
+    std.Io.sleep(io, std.Io.Duration.fromSeconds(2), .awake) catch {};
+}
+
 test "send: a collector that accepts and never answers is cut off by the timeout" {
     const io = testing.io;
-    // Never accept()ed: the kernel completes the handshake, the TLS
-    // ClientHello goes out, and no reply ever comes — a wedged collector.
+    // Keep the accepted socket open so the test observes a stalled peer on
+    // every platform. Leaving it in the listen backlog is platform-dependent.
     const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
     var server = try addr.listen(io, .{});
     defer server.deinit(io);
+    const holder = try std.Thread.spawn(.{}, holdSidecarConnection, .{ &server, io });
+    defer holder.join();
     var url_buf: [64]u8 = undefined;
     const url = try std.fmt.bufPrint(&url_buf, "https://127.0.0.1:{d}", .{server.socket.address.getPort()});
 
