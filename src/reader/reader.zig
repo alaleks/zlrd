@@ -43,8 +43,8 @@ pub const Out = struct {
     /// read loops poll this and stop early instead of formatting the rest of
     /// a file nobody will read.
     broken: bool = false,
-    /// When set, writes append here directly instead of buffering for `file`. The
-    /// parallel scan gives every worker its own sink, so formatting happens
+    /// When set, writes append here directly instead of buffering for `file`.
+    /// The parallel scan gives every worker its own sink, so formatting happens
     /// on all cores while one thread writes the pieces out in order.
     sink: ?*std.ArrayList(u8) = null,
 
@@ -705,7 +705,7 @@ pub const FilterState = struct {
     /// question out of the per-line path: one scan of the whole chunk
     /// instead of one call per line over the same bytes.
     pub fn beginChunk(self: *FilterState, chunk: []const u8) void {
-        self.chunk_may_have_ansi = simd.findByte(chunk, 0, '#') != null;
+        self.chunk_may_have_ansi = simd.hasLiteralAnsi(chunk);
     }
 
     pub fn checkLine(self: *FilterState, raw_line: []const u8) ?CheckedLine {
@@ -1336,7 +1336,7 @@ const ChunkWorker = struct {
         var start: usize = 0;
         while (start < chunk.len) {
             const boundary = findLineEnd(chunk, start);
-            self.filter_state.chunk_may_have_ansi = boundary.has_hash;
+            self.filter_state.chunk_may_have_ansi = boundary.has_ansi;
             const nl = boundary.end orelse chunk.len;
             const line = chunk[start..nl];
             if (line.len > 0) {
@@ -1559,11 +1559,17 @@ fn wantsJsonExpansion(args: flags.Args, th: *const Theme) bool {
 }
 
 /// Stop tracking hashes after the first one; only the newline still matters.
-fn findLineEnd(bytes: []const u8, start: usize) struct { end: ?usize, has_hash: bool } {
+fn findLineEnd(bytes: []const u8, start: usize) struct { end: ?usize, has_hash: bool, has_ansi: bool } {
     const first = simd.findEither(bytes, start, '\n', '#') orelse
-        return .{ .end = null, .has_hash = false };
-    if (bytes[first] == '\n') return .{ .end = first, .has_hash = false };
-    return .{ .end = simd.findByte(bytes, first + 1, '\n'), .has_hash = true };
+        return .{ .end = null, .has_hash = false, .has_ansi = false };
+    if (bytes[first] == '\n') return .{ .end = first, .has_hash = false, .has_ansi = false };
+    const nl = simd.findByte(bytes, first + 1, '\n');
+    const line_end = nl orelse bytes.len;
+    return .{
+        .end = nl,
+        .has_hash = true,
+        .has_ansi = simd.hasLiteralAnsi(bytes[start..line_end]),
+    };
 }
 
 /// Splits `file` into lines and hands each to `handler.line(bytes)`.
@@ -1603,10 +1609,10 @@ fn scanLinesFrom(allocator: std.mem.Allocator, file: std.Io.File, handler: anyty
         while (true) {
             const boundary = findLineEnd(filled, start);
             const nl = boundary.end orelse {
-                carry_has_hash = boundary.has_hash;
+            carry_has_hash = boundary.has_ansi;
                 break;
             };
-            if (@hasDecl(@TypeOf(handler.*), "prepareLine")) handler.prepareLine(boundary.has_hash);
+            if (@hasDecl(@TypeOf(handler.*), "prepareLine")) handler.prepareLine(boundary.has_ansi);
             try handler.line(filled[start..nl]);
             start = nl + 1;
         }
@@ -1644,8 +1650,8 @@ const PrintHandler = struct {
     batch: usize = 0,
     page: usize = 1,
 
-    fn prepareLine(self: *PrintHandler, has_hash: bool) void {
-        self.filter_state.chunk_may_have_ansi = has_hash;
+    fn prepareLine(self: *PrintHandler, has_ansi: bool) void {
+        self.filter_state.chunk_may_have_ansi = has_ansi;
     }
 
     fn line(self: *PrintHandler, bytes: []const u8) !void {
@@ -1706,8 +1712,8 @@ const AggregateHandler = struct {
         self.aggregator.deinit();
     }
 
-    fn prepareLine(self: *AggregateHandler, has_hash: bool) void {
-        self.filter_state.chunk_may_have_ansi = has_hash;
+    fn prepareLine(self: *AggregateHandler, has_ansi: bool) void {
+        self.filter_state.chunk_may_have_ansi = has_ansi;
     }
 
     fn line(self: *AggregateHandler, bytes: []const u8) !void {

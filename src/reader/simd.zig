@@ -365,6 +365,12 @@ pub fn stripLiteralAnsi(dst: []u8, src: []const u8) []const u8 {
     return dst[0 .. out + tail];
 }
 
+/// Fast predicate used by readers to avoid entering the stripping path for
+/// ordinary log messages that merely contain a `#` character.
+pub inline fn hasLiteralAnsi(src: []const u8) bool {
+    return findLiteralAnsi(src, 0) != null;
+}
+
 const literal_ansi_prefix = "#033[";
 
 /// Index of the next `#033[` in `src` at or after `from`, or null.
@@ -1018,6 +1024,11 @@ test "stripLiteralAnsi: leaves a line without escapes untouched" {
     try std.testing.expectEqualStrings(src, got);
     // Returned as-is, not copied.
     try std.testing.expectEqual(src.ptr, got.ptr);
+}
+
+test "hasLiteralAnsi only accepts the journalctl escape prefix" {
+    try std.testing.expect(!hasLiteralAnsi("message #not-an-escape"));
+    try std.testing.expect(hasLiteralAnsi("message #033[31mred"));
 }
 
 test "stripLiteralAnsi: removes well-formed sequences and keeps the rest" {

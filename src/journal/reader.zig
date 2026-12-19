@@ -447,6 +447,8 @@ pub const Iterator = struct {
         if (head.object.type != @backingInt(fmt.ObjectType.entry_array)) return error.InvalidObjectType;
         if (head.object.size < @sizeOf(fmt.EntryArrayHead)) return error.InvalidObjectSize;
         try self.reader.checkObjectFits(self.array_offset, head.object.size);
+        if ((head.object.size - @sizeOf(fmt.EntryArrayHead)) % self.array_item_sz != 0)
+            return error.InvalidObjectSize;
 
         self.array_capacity = (head.object.size - @sizeOf(fmt.EntryArrayHead)) / self.array_item_sz;
         self.next_array_offset = head.next_entry_array_offset;
@@ -612,7 +614,9 @@ pub const Iterator = struct {
 
         const compact = self.compact;
         const item_sz = self.entry_item_sz;
-        const n_items = (head.object.size - @sizeOf(fmt.EntryHead)) / item_sz;
+        const item_bytes = head.object.size - @sizeOf(fmt.EntryHead);
+        if (item_bytes % item_sz != 0) return error.InvalidObjectSize;
+        const n_items = item_bytes / item_sz;
         if (n_items > max_entry_fields) return error.EntryTooLarge;
 
         var arena = std.heap.ArenaAllocator.init(allocator);
@@ -2006,6 +2010,30 @@ test "Iterator rejects an entry with more items than max_entry_fields" {
 
     var it = r.iterator();
     try testing.expectError(error.EntryTooLarge, it.next(testing.allocator));
+}
+
+test "Iterator rejects an entry with a partial item" {
+    const tio = debug_io;
+    var b = SyntheticBuilder.init(testing.allocator);
+    defer b.deinit();
+    try b.writeHeader(0);
+
+    const d = try b.writeData("MESSAGE=ok");
+    const e = try b.writeEntry(1, 1, &.{d});
+    const arr = try b.writeEntryArray(&.{e});
+    b.patchHeaderEntryArray(arr);
+
+    const eh: *fmt.EntryHead = @ptrCast(@alignCast(b.bytes.items[@intCast(e)..].ptr));
+    eh.object.size += 1;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try b.write(tmp.dir, "partial-item.journal");
+
+    var r = try Reader.open(tio, tmp.dir, "partial-item.journal");
+    defer r.deinit();
+    var it = r.iterator();
+    try testing.expectError(error.InvalidObjectSize, it.next(testing.allocator));
 }
 
 test "Iterator rejects a data payload without a key separator" {

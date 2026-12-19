@@ -71,6 +71,18 @@ fn twoDigits(s: []const u8) ?i64 {
     return @as(i64, s[0] - '0') * 10 + @as(i64, s[1] - '0');
 }
 
+fn isLeapYear(year: i64) bool {
+    return @mod(year, 4) == 0 and (@mod(year, 100) != 0 or @mod(year, 400) == 0);
+}
+
+fn daysInMonth(year: i64, month: i64) i64 {
+    return switch (month) {
+        2 => if (isLeapYear(year)) 29 else 28,
+        4, 6, 9, 11 => 30,
+        else => 31,
+    };
+}
+
 /// Converts a `YYYY-MM-DD` date and an `HH:MM[:SS]` time into a second count
 /// on the shared calendar. Returns null when either is malformed.
 ///
@@ -85,7 +97,7 @@ pub fn toSeconds(date: []const u8, time: ?[]const u8) ?i64 {
     }
     const month = twoDigits(date[5..]) orelse return null;
     const day = twoDigits(date[8..]) orelse return null;
-    if (month < 1 or month > 12 or day < 1 or day > 31) return null;
+    if (month < 1 or month > 12 or day < 1 or day > daysInMonth(year, month)) return null;
 
     var secs = daysFromCivil(year, month, day) * 86_400;
     if (time) |t| {
@@ -133,7 +145,9 @@ pub fn fromSeconds(secs: i64) Cutoff {
 /// be read as a date.
 pub fn cutoffBefore(anchor_date: []const u8, anchor_time: ?[]const u8, window_ms: u64) ?Cutoff {
     const secs = toSeconds(anchor_date, anchor_time) orelse return null;
-    const window_s: i64 = @intCast(window_ms / 1000);
+    const window_s_u64 = window_ms / 1000;
+    if (window_s_u64 > std.math.maxInt(i64)) return null;
+    const window_s: i64 = @intCast(window_s_u64);
     return fromSeconds(secs - window_s);
 }
 
@@ -201,6 +215,8 @@ test "toSeconds rejects malformed input instead of guessing" {
     try testing.expectEqual(@as(?i64, null), toSeconds("2026-13-03", null));
     try testing.expectEqual(@as(?i64, null), toSeconds("2026-09-03", "25:00:00"));
     try testing.expectEqual(@as(?i64, null), toSeconds("short", null));
+    try testing.expectEqual(@as(?i64, null), toSeconds("2026-02-29", null));
+    try testing.expectEqual(@as(?i64, null), toSeconds("2024-04-31", null));
 }
 
 test "a window crossing midnight lands on the previous day" {

@@ -142,30 +142,30 @@ sudo install zig-out/bin/zlrd zig-out/bin/zlrd-lite /usr/local/bin/
 
 ## Performance & minimal resource footprint
 
-Measured with [`bench/vs-tools.sh`](bench/vs-tools.sh) on Apple M5 (40.4 MB / 400k lines of mixed JSON + bracketed + logfmt; output written to a real file, never `/dev/null`).
+Measured with [`bench/vs-tools.sh`](bench/vs-tools.sh) on Darwin arm64 (40.4 MB / 400k lines of mixed JSON + bracketed + logfmt; output written to a real file, never `/dev/null`). This run used the post-optimization build and the best of five warm-cache runs.
 
 ```text
 Filter errors on JSONL (22 298 matches — identical JSON output)
-  zlrd -l error --output json  ██                       21 ms  (1 010 MB/s · 12.8×)
-  grep '"level":"error"'       ██                       25 ms  (  848 MB/s · substring only)
-  jq 'select(.level=="error")' ██████████████████████  269 ms  (   79 MB/s · 1.0×)
+  zlrd -l error --output json  ██                        18 ms  (1 178 MB/s · 14.4×)
+  grep '"level":"error"'       ██                        23 ms  (  922 MB/s · substring only)
+  jq 'select(.level=="error")' ██████████████████████  259 ms  (   82 MB/s · 1.0×)
 
 Group repeated lines (17.2 MB → 160 distinct groups)
-  zlrd -a                      ██                       28 ms  (11.8×)
-  awk hash table               ███████████████████     262 ms  ( 1.3×)
-  sort | uniq -c | sort -rn    ████████████████████████ 331 ms  ( 1.0×)
+  zlrd -a                      ██                        75 ms  ( 3.8×)
+  awk hash table               ███████████████████     284 ms  ( 1.1×)
+  sort | uniq -c | sort -rn    ████████████████████████ 317 ms  ( 1.0×)
 
 Plain substring search (40.4 MB)
-  zlrd -s                      ████████████             23 ms  ( 1.9×)
-  GNU grep                     ████████████████████████ 44 ms  ( 1.0×)
+  zlrd -s                      ████████████             25 ms  ( 1.6×)
+  GNU grep                     ████████████████████████ 40 ms  ( 1.0×)
 ```
 
 | Workload | `zlrd` | Baseline | Result |
 | --- | ---: | ---: | --- |
-| Mixed-format level filter (`JSON` + `[ERROR]` + `logfmt`) | **27 ms** | `grep` 32 ms · `jq` fails | **3× more errors found** (66 787 vs 22 298) |
-| Pure JSONL level filter (`--output json`) | **21 ms** | `jq` 269 ms | **12.8× faster** (**1 010 MB/s**) |
-| Grouping repeated lines (`-a`) | **28 ms** | `awk` 262 ms · `sort\|uniq` 331 ms | **9.4–11.8× faster** |
-| Substring search (`-s`) | **23 ms** | GNU `grep` 44 ms | **1.9× faster** |
+| Mixed-format level filter (`JSON` + `[ERROR]` + `logfmt`) | **21 ms** | `grep` 28 ms · `jq` fails | **3× more errors found** (66 787 vs 22 298) |
+| Pure JSONL level filter (`--output json`) | **18 ms** | `jq` 259 ms | **14.4× faster** (**1 178 MB/s**) |
+| Grouping repeated lines (`-a`) | **75 ms** | `awk` 284 ms · `sort\|uniq` 317 ms | **3.8–4.2× faster** |
+| Substring search (`-s`) | **25 ms** | GNU `grep` 40 ms | **1.6× faster** |
 
 ### Built to run on tiny boxes: 2.7 MB RAM over 704 million lines
 
@@ -185,7 +185,7 @@ A typical log stack (Promtail/Vector + Loki/Prometheus + Alertmanager) takes **3
 - **Parallel line-aligned scan:** `grep`, `awk`, and `jq` are single-threaded. For seekable files ≥ 4 MB, `zlrd` splits input at line boundaries across cores, filters/formats in parallel, and writes chunks back in exact original order (byte-for-byte identical to the serial path). Peak memory stays bounded by one chunk per worker, not the file size.
 - **SIMD parsing & zero hidden allocations:** vectorised scanning for JSON strings, levels, timestamps, and literal ANSI stripping; fixed scratch buffers for nested JSON/protobuf decoding and stack-trace capture.
 - **Honest benchmark rules:** output goes to a real file (never `/dev/null`, where GNU `grep` short-circuits like `-q`), and every row verifies exact output line counts.
-- **Where `zlrd` is slower:** reading `.gz` files takes 92 ms vs `gzcat | grep` at 39 ms. `zlrd`'s inflate itself runs in ~39 ms (vs zlib's 34 ms), but a shell pipe splits decompression and search across two processes on two cores, whereas `.gz` cannot be split for parallel scanning without decompressing first. Full-file formatting of 400k records takes 34 ms vs `cat` at 25 ms (`wc -l` takes 45 ms).
+- **Where `zlrd` is slower:** reading `.gz` files takes about 190 ms vs `gzcat | grep` at 42 ms. A shell pipe splits decompression and search across two processes on two cores, while `.gz` cannot be split for parallel scanning without decompressing first. Full-file formatting of 400k records takes 30 ms vs `cat` at 19 ms (`wc -l` takes 39 ms).
 
 </details>
 

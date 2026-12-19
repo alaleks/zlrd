@@ -173,7 +173,7 @@ pub fn readGzip(
     const file = try std.Io.Dir.cwd().openFile(debug_io, path, .{});
     defer file.close(debug_io);
 
-    var file_buf: [4096]u8 = undefined;
+    var file_buf: [64 * 1024]u8 = undefined;
     var file_reader = file.reader(debug_io, &file_buf);
 
     var decompress_buf: [std.compress.flate.max_window_len]u8 = undefined;
