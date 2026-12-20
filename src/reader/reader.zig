@@ -1609,7 +1609,7 @@ fn scanLinesFrom(allocator: std.mem.Allocator, file: std.Io.File, handler: anyty
         while (true) {
             const boundary = findLineEnd(filled, start);
             const nl = boundary.end orelse {
-            carry_has_hash = boundary.has_ansi;
+                carry_has_hash = boundary.has_ansi;
                 break;
             };
             if (@hasDecl(@TypeOf(handler.*), "prepareLine")) handler.prepareLine(boundary.has_ansi);
